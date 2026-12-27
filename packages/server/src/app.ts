@@ -4,15 +4,26 @@ import fastifyStatic from '@fastify/static';
 import { AppError, type HealthResponse, serializeError } from '@my-context/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { AppConfig } from './config.js';
+import {
+  type McpAuthenticator,
+  createDbTokenAuthenticator,
+  registerMcpRoutes,
+} from './modules/mcp/index.js';
 import type { DatabaseHandle } from './modules/storage/db.js';
 
 export interface BuildAppOptions {
   db: DatabaseHandle;
   config: AppConfig;
   staticDir?: string;
+  mcpAuthenticate?: McpAuthenticator;
 }
 
-export function buildApp({ db, config, staticDir }: BuildAppOptions): FastifyInstance {
+export function buildApp({
+  db,
+  config,
+  staticDir,
+  mcpAuthenticate,
+}: BuildAppOptions): FastifyInstance {
   const app = Fastify({
     trustProxy: '127.0.0.1',
     logger: config.NODE_ENV !== 'test',
@@ -44,6 +55,10 @@ export function buildApp({ db, config, staticDir }: BuildAppOptions): FastifyIns
       };
       return reply.status(503).send(body);
     }
+  });
+
+  registerMcpRoutes(app, {
+    authenticate: mcpAuthenticate ?? createDbTokenAuthenticator(db),
   });
 
   const resolvedStaticDir = staticDir ? resolve(staticDir) : undefined;
