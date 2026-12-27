@@ -13,7 +13,8 @@ my-context는 개인의 기본 프로필과 Google Drive(OAuth)에 연동된 Obs
 - `bash ~/.claude/skills/prj-docs/scripts/check.sh [--quiet]`: 관리 문서 형식과 자동 생성 구간을 검사한다. Antigravity는 `~/.gemini/config/skills/prj-docs/scripts/check.sh`를 쓴다. pre-commit 훅이 자동으로 실행하고, 작업 단위를 끝내기 전에 직접 돌려 통과시킨다.
 - `bash ~/.claude/skills/prj-docs/scripts/sync-docs.sh [--check]`: 자동 생성 구간(ADR 목차)을 갱신하거나 검사한다. Antigravity 경로는 위와 같은 방식이다.
 - 위 스크립트는 prj-docs 스킬이 원본이고 전역에 링크해 쓴다. 프로젝트에 복사하지 않는다.
-- 빌드, 테스트, 린트 명령: 미정 (모노레포 뼈대가 구성되면 설정 파일만으로 알 수 없는 실행 순서, 필수 환경 변수, 느린 테스트 분리 규칙을 여기에 적는다).
+- 모노레포 검증 및 빌드: `pnpm install` 후 `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`를 실행한다. `pnpm typecheck`와 `pnpm test`는 `@my-context/shared`를 자동 선행 빌드하므로 별도 선행 빌드 없이 깨끗한 체크아웃에서 바로 실행할 수 있다.
+- 로컬 개발 서버: `pnpm dev`로 서버(`packages/server`)와 웹(`packages/web`)을 함께 실행한다. SQLite 테스트는 `:memory:` DB를 쓰므로 별도 외부 환경 변수 없이 동작한다.
 
 ## 세션 시작 시 먼저 읽을 것
 
