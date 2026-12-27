@@ -88,10 +88,19 @@ describe('storage crypto', () => {
     const cfg = loadConfig({
       NODE_ENV: 'test',
       PORT: '4000',
+      PUBLIC_BASE_URL: 'https://context.example.com///',
       TOKEN_ENCRYPTION_KEY: hexKey,
       ALLOWED_EMAILS: ' Alice@Example.com , bob@example.com , ',
     });
     expect(cfg.PORT).toBe(4000);
+    expect(cfg.PUBLIC_BASE_URL).toBe('https://context.example.com');
     expect(cfg.ALLOWED_EMAILS).toEqual(['alice@example.com', 'bob@example.com']);
+
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'test',
+        PUBLIC_BASE_URL: 'ftp://context.example.com',
+      }),
+    ).toThrow(/http or https/);
   });
 });

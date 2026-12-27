@@ -60,6 +60,53 @@ describe('GET /healthz', () => {
       },
     });
 
+    const assetRes = await app.inject({ method: 'GET', url: '/assets/missing.js' });
+    expect(assetRes.statusCode).toBe(404);
+
+    const fileExtRes = await app.inject({ method: 'GET', url: '/favicon.ico' });
+    expect(fileExtRes.statusCode).toBe(404);
+
+    const jsonAcceptRes = await app.inject({
+      method: 'GET',
+      url: '/dashboard/tasks',
+      headers: { accept: 'application/json' },
+    });
+    expect(jsonAcceptRes.statusCode).toBe(404);
+
+    await app.close();
+  });
+
+  it('returns 503 when database is closed', async () => {
+    db = openDatabase(':memory:');
+    const config = loadConfig({ NODE_ENV: 'test' });
+    const app = buildApp({ db, config });
+
+    db.close();
+    db = undefined;
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/healthz',
+    });
+
+    expect(response.statusCode).toBe(503);
+    const body = response.json() as { status: string; db: string; uptimeSec: number };
+    expect(body.status).toBe('error');
+    expect(body.db).toBe('error');
+
+    await app.close();
+  });
+
+  it('returns 404 when staticDir exists without index.html', async () => {
+    db = openDatabase(':memory:');
+    tempDir = mkdtempSync(join(tmpdir(), 'my-context-empty-web-'));
+
+    const config = loadConfig({ NODE_ENV: 'test' });
+    const app = buildApp({ db, config, staticDir: tempDir });
+
+    const res = await app.inject({ method: 'GET', url: '/dashboard' });
+    expect(res.statusCode).toBe(404);
+
     await app.close();
   });
 });

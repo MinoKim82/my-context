@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { type DatabaseHandle, openDatabase } from '../src/modules/storage/db.js';
 
@@ -116,6 +119,7 @@ describe('storage database', () => {
     );
 
     expect(search('synchronization')).toEqual(['note-1']);
+    expect(search('architecture')).toEqual(['note-1']);
 
     // Update note content -> old term removed, new term indexed
     db.raw
@@ -128,13 +132,79 @@ describe('storage database', () => {
     db.raw.prepare('UPDATE vault_files SET trashed = 1 WHERE drive_file_id = ?').run('note-1');
     expect(search('FTS5')).toEqual([]);
 
-    // Restore note -> re-indexed into FTS5
+    // Updating content while trashed=1 must NOT re-index into FTS5
+    db.raw
+      .prepare('UPDATE vault_files SET content_md = ? WHERE drive_file_id = ?')
+      .run('Edited while trashed keyword_hidden', 'note-1');
+    expect(search('keyword_hidden')).toEqual([]);
+
+    // Restore note -> re-indexed into FTS5 with latest content
     db.raw.prepare('UPDATE vault_files SET trashed = 0 WHERE drive_file_id = ?').run('note-1');
-    expect(search('FTS5')).toEqual(['note-1']);
+    expect(search('keyword_hidden')).toEqual(['note-1']);
+
+    // Non-note -> note transition indexes into FTS5; note -> non-note removes from FTS5
+    db.raw
+      .prepare("UPDATE vault_files SET file_kind = 'note', content_md = ? WHERE drive_file_id = ?")
+      .run('Converted diagram caption', 'img-1');
+    expect(search('diagram')).toEqual(['img-1']);
+
+    db.raw
+      .prepare("UPDATE vault_files SET file_kind = 'image' WHERE drive_file_id = ?")
+      .run('img-1');
+    expect(search('diagram')).toEqual([]);
 
     // Delete note -> removed from FTS5
     db.raw.prepare('DELETE FROM vault_files WHERE drive_file_id = ?').run('note-1');
-    expect(search('FTS5')).toEqual([]);
+    expect(search('keyword_hidden')).toEqual([]);
+  });
+
+  it('rolls back transactions on error', () => {
+    expect(() => {
+      db.transaction(() => {
+        db.appendActivityEvent({
+          entityType: 'profile',
+          entityId: 'identity',
+          action: 'updated',
+          actorId: 'user',
+          summary: 'Should roll back',
+        });
+        throw new Error('boom');
+      });
+    }).toThrow('boom');
+
+    const countRow = db.raw.prepare('SELECT COUNT(*) AS count FROM activity_events').get() as {
+      count: number;
+    };
+    expect(countRow.count).toBe(0);
+  });
+
+  it('creates a readable snapshot via db.backup()', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'my-context-backup-'));
+    try {
+      db.appendActivityEvent({
+        entityType: 'task',
+        entityId: 'task-backup-1',
+        project: 'my-context',
+        action: 'created',
+        actorId: 'claude-code',
+        summary: 'Persisted before backup',
+      });
+
+      const backupPath = join(tempDir, 'snapshot.db');
+      await db.backup(backupPath);
+
+      const restored = openDatabase(backupPath);
+      try {
+        const rows = restored.raw
+          .prepare('SELECT entity_id, summary FROM activity_events')
+          .all() as Array<{ entity_id: string; summary: string }>;
+        expect(rows).toEqual([{ entity_id: 'task-backup-1', summary: 'Persisted before backup' }]);
+      } finally {
+        restored.close();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('appends activity_events with monotonically increasing seq', () => {
