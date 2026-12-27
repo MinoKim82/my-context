@@ -24,14 +24,14 @@ function parseScopes(scopesJson: string): AgentScope[] | null {
     return null;
   }
 
-  const scopes: AgentScope[] = [];
+  const scopes = new Set<AgentScope>();
   for (const item of parsed) {
     if (typeof item !== 'string' || !VALID_SCOPE_SET.has(item)) {
       return null;
     }
-    scopes.push(item as AgentScope);
+    scopes.add(item as AgentScope);
   }
-  return scopes;
+  return [...scopes];
 }
 
 export function createDbTokenAuthenticator(db: DatabaseHandle): McpAuthenticator {
