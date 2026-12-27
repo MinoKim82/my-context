@@ -1,0 +1,20 @@
+{
+  "name": "my-context",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "lint": "biome check .",
+    "typecheck": "pnpm --filter @my-context/shared build && pnpm -r --if-present typecheck",
+    "test": "pnpm --filter @my-context/shared build && pnpm -r --if-present test",
+    "build": "pnpm -r --if-present build",
+    "dev": "pnpm --parallel --filter @my-context/server --filter @my-context/web dev"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "typescript": "^5.8.2"
+  }
+}
