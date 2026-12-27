@@ -37,10 +37,16 @@ const configSchema = z.object({
     z.enum(['development', 'test', 'production']).default('development'),
   ),
   DATA_DIR: z.preprocess(emptyToUndefined, z.string().min(1).default('./data')),
-  PUBLIC_BASE_URL: z.preprocess(
-    emptyToUndefined,
-    z.string().url().default('http://localhost:3000'),
-  ),
+  PUBLIC_BASE_URL: z
+    .preprocess(emptyToUndefined, z.string().url().default('http://localhost:3000'))
+    .refine(
+      (val) => {
+        const protocol = new URL(val).protocol;
+        return protocol === 'http:' || protocol === 'https:';
+      },
+      { message: 'PUBLIC_BASE_URL must use http or https protocol' },
+    )
+    .transform((val) => val.replace(/\/+$/, '')),
   TOKEN_ENCRYPTION_KEY: optionalString.refine(
     (val) => {
       if (val === undefined) {

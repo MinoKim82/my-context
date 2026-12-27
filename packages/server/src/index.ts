@@ -21,14 +21,21 @@ async function main(): Promise<void> {
     }
     shuttingDown = true;
     app.log.info({ signal }, 'Shutting down server');
+    let exitCode = 0;
     try {
       await app.close();
-      db.close();
-      process.exit(0);
     } catch (err) {
       app.log.error(err, 'Error during shutdown');
-      process.exit(1);
+      exitCode = 1;
+    } finally {
+      try {
+        db.close();
+      } catch (err) {
+        app.log.error(err, 'Error closing database');
+        exitCode = 1;
+      }
     }
+    process.exit(exitCode);
   };
 
   process.on('SIGINT', () => {

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import fastifyStatic from '@fastify/static';
 import { AppError, type HealthResponse, serializeError } from '@my-context/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -47,9 +47,10 @@ export function buildApp({ db, config, staticDir }: BuildAppOptions): FastifyIns
   });
 
   const resolvedStaticDir = staticDir ? resolve(staticDir) : undefined;
-  const hasStaticDir = resolvedStaticDir !== undefined && existsSync(resolvedStaticDir);
+  const hasStaticIndex =
+    resolvedStaticDir !== undefined && existsSync(join(resolvedStaticDir, 'index.html'));
 
-  if (hasStaticDir && resolvedStaticDir) {
+  if (hasStaticIndex && resolvedStaticDir) {
     app.register(fastifyStatic, {
       root: resolvedStaticDir,
       prefix: '/',
@@ -65,8 +66,20 @@ export function buildApp({ db, config, staticDir }: BuildAppOptions): FastifyIns
       pathname === '/api' ||
       pathname.startsWith('/api/') ||
       pathname === '/healthz';
+    const isAssetPath = pathname === '/assets' || pathname.startsWith('/assets/');
+    const hasFileExtension = extname(pathname) !== '';
+    const acceptHeader = request.headers.accept;
+    const acceptsHtml =
+      !acceptHeader || acceptHeader.includes('text/html') || acceptHeader.includes('*/*');
 
-    if (hasStaticDir && request.method === 'GET' && !isApiOrMcp) {
+    if (
+      hasStaticIndex &&
+      request.method === 'GET' &&
+      !isApiOrMcp &&
+      !isAssetPath &&
+      !hasFileExtension &&
+      acceptsHtml
+    ) {
       return reply.sendFile('index.html');
     }
 
