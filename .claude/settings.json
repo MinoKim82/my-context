@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$HOME/.claude/skills/prj-docs/scripts/stop-doc-check.sh\"; [ -f \"$f\" ] && exec bash \"$f\"; exit 0",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}
