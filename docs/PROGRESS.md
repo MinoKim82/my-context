@@ -9,7 +9,7 @@
 ### M1. 관리 문서 체계 도입
 
 - [x] 관리 문서 뼈대 생성 (prj-init bootstrap)
-- [ ] 관리 문서의 TODO 자리를 프로젝트 내용으로 채우고 check.sh 통과
+- [x] 관리 문서의 TODO 자리를 프로젝트 내용으로 채우고 check.sh 통과
 
 ### M2. 아키텍처 및 스펙 확정 (초안)
 
@@ -37,8 +37,9 @@
 
 ## 현재 상태
 
-my-context 관리 문서 체계를 `.worktrees/chore/init-docs` 워크트리에서 초기화하고 있다. 기술 스택은 TypeScript 모노레포(MCP TypeScript SDK, 웹 대시보드, SQLite)를 1차 후보로 두었으며, 세부 프레임워크, 배포 방식, 빌드/테스트/린트 명령은 미정이다.
+my-context 관리 문서 체계 도입(M1)을 완료해 AGENTS.md, README.md, ADR 0001, PROGRESS.md, MEMORY.md 작성과 check.sh 검증을 마쳤다. 기술 스택은 TypeScript 모노레포(MCP TypeScript SDK, 웹 대시보드, SQLite)를 1차 후보로 두었으며, 다음 단계(M2)에서 세부 프레임워크, 배포 방식, 빌드/테스트/린트 명령과 스펙을 확정할 예정이다.
 
 ## 최근 변경
 
+- 2026-12-27 프로젝트 내용으로 관리 문서 작성 완료 및 M1 마일스톤 완료
 - 2026-12-27 prj-init로 관리 문서 체계 뼈대 도입
