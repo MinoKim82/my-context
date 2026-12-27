@@ -2,7 +2,7 @@
 
 마일스톤과 진행 사항을 기록한다. 갱신은 doc-keeper가 작업 단위가 끝날 때마다 한다.
 
-- 마지막 갱신: 2026-12-27
+- 마지막 갱신: 2026-12-28
 
 ## 마일스톤
 
@@ -11,11 +11,13 @@
 - [x] 관리 문서 뼈대 생성 (prj-init bootstrap)
 - [x] 관리 문서의 TODO 자리를 프로젝트 내용으로 채우고 check.sh 통과
 
-### M2. 아키텍처 및 스펙 확정 (초안)
+### M2. 아키텍처 및 스펙 확정
 
-- [ ] 세부 프레임워크, 배포 방식, 빌드/테스트/린트 명령 확정 (현재 미정)
-- [ ] TypeScript 모노레포 구조와 SQLite 저장소 스키마 확정
-- [ ] 사용자 프로필, 노트 동기화, 다중 에이전트 협업 프로토콜 명세 작성
+- [x] 기술 스택, 단일 컨테이너 모듈러 모놀리스 구조, 배포 방식 확정 (ADR 0002, ADR 0003)
+- [x] MCP 전송/인증, Google Drive 동기화/쓰기, 다중 에이전트 협업 핵심 아키텍처 결정 및 용어집 작성 (ADR 0004-0006, `docs/GLOSSARY.md`)
+- [ ] pnpm workspace 모노레포 뼈대 구성 및 빌드/테스트/린트 명령 확정
+- [ ] SQLite 상세 스키마(DDL) 및 사용자 프로필/노트 동기화/협업 API 명세 작성
+- [ ] MCP Stateless Streamable HTTP 및 Bearer 토큰 호환성 스모크 프로토타입 검증
 
 ### M3. Google OAuth 및 Obsidian 노트 동기화 (초안)
 
@@ -37,9 +39,10 @@
 
 ## 현재 상태
 
-my-context 관리 문서 체계 도입(M1)을 완료해 AGENTS.md, README.md, ADR 0001, PROGRESS.md, MEMORY.md 작성과 check.sh 검증을 마쳤다. 기술 스택은 TypeScript 모노레포(MCP TypeScript SDK, 웹 대시보드, SQLite)를 1차 후보로 두었으며, 다음 단계(M2)에서 세부 프레임워크, 배포 방식, 빌드/테스트/린트 명령과 스펙을 확정할 예정이다.
+M1(관리 문서 체계 도입) 완료에 이어 M2의 핵심 아키텍처 결정(ADR 0002-0006)과 도메인 용어집(`docs/GLOSSARY.md`) 작성을 마쳤다. Node.js 22, TypeScript, Fastify, `better-sqlite3`(WAL/FTS5), React/Vite/Tailwind 기반 단일 컨테이너(`linux/amd64`) pnpm workspace 모노레포 구조와 GitHub Actions(GHCR)/Doppler 호스트 주입 배포 방식을 확정했다. 다음으로 pnpm workspace 뼈대 구성과 빌드/테스트/린트 명령 확정, SQLite 상세 스키마 및 API/MCP 명세 작성, MCP Stateless Streamable HTTP 스모크 프로토타입 검증을 진행할 예정이다.
 
 ## 최근 변경
 
+- 2026-12-28 아키텍처 결정 ADR 0002-0006 확정, 도메인 용어집(docs/GLOSSARY.md) 작성 및 AGENTS.md/MEMORY.md 반영
 - 2026-12-27 프로젝트 내용으로 관리 문서 작성 완료 및 M1 마일스톤 완료
 - 2026-12-27 prj-init로 관리 문서 체계 뼈대 도입
