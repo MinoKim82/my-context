@@ -13,7 +13,7 @@ my-context는 개인의 기본 프로필과 Google Drive(OAuth)에 연동된 Obs
 - `bash ~/.claude/skills/prj-docs/scripts/check.sh [--quiet]`: 관리 문서 형식과 자동 생성 구간을 검사한다. Antigravity는 `~/.gemini/config/skills/prj-docs/scripts/check.sh`를 쓴다. pre-commit 훅이 자동으로 실행하고, 작업 단위를 끝내기 전에 직접 돌려 통과시킨다.
 - `bash ~/.claude/skills/prj-docs/scripts/sync-docs.sh [--check]`: 자동 생성 구간(ADR 목차)을 갱신하거나 검사한다. Antigravity 경로는 위와 같은 방식이다.
 - 위 스크립트는 prj-docs 스킬이 원본이고 전역에 링크해 쓴다. 프로젝트에 복사하지 않는다.
-- 빌드, 테스트, 린트 명령: 미정 (기술 스택이 확정되면 설정 파일만으로 알 수 없는 실행 순서, 필수 환경 변수, 느린 테스트 분리 규칙을 여기에 적는다).
+- 빌드, 테스트, 린트 명령: 미정 (모노레포 뼈대가 구성되면 설정 파일만으로 알 수 없는 실행 순서, 필수 환경 변수, 느린 테스트 분리 규칙을 여기에 적는다).
 
 ## 세션 시작 시 먼저 읽을 것
 
@@ -29,7 +29,7 @@ AGENTS.md, README.md, CLAUDE.md만 루트에 두고 나머지 관리 문서는 `
 AGENTS.md, README.md, CLAUDE.md   루트 문서 (CLAUDE.md는 "@AGENTS.md" 한 줄 포인터)
 docs/ADR.md, docs/adr/NNNN-slug.md   결정 기록 (목차와 상세)
 docs/PROGRESS.md, docs/MEMORY.md     진행 사항, 공유 기억
-docs/GLOSSARY.md                     용어집 (필요해질 때 처음 만든다)
+docs/GLOSSARY.md                     도메인 용어집
 .agents/docs-system/docs.conf, .agents/docs-system/check.d/  프로젝트 소유 설정과 검사 확장
 .githooks/pre-commit                 커밋 전 검사 훅 등록 (전역 스킬의 check.sh 실행)
 .agents/hooks.json                   Stop 훅 등록 (Antigravity)
@@ -38,7 +38,7 @@ docs/GLOSSARY.md                     용어집 (필요해질 때 처음 만든�
 ```
 
 - 정본은 AGENTS.md 하나다. CLAUDE.md는 `@AGENTS.md` 한 줄로 두고 내용을 더하지 않는다.
-- 용어집이 필요해지면 `docs/GLOSSARY.md`로 만든다. 루트에 GLOSSARY.md를 두지 않는다.
+- 도메인 용어집은 `docs/GLOSSARY.md`에 둔다. 루트에 GLOSSARY.md를 두지 않는다.
 - 검사 스크립트(prj-docs 스킬)와 doc-keeper 서브에이전트는 전역에 링크해 쓴다. 프로젝트에는 훅 등록만 둔다.
 - 검사 동작은 프로젝트 소유 설정인 `.agents/docs-system/docs.conf`와 `.agents/docs-system/check.d/`로 바꾼다.
 
