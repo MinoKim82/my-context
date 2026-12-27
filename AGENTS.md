@@ -5,8 +5,8 @@ my-context에서 작업하는 모든 에이전트(Claude Code, Antigravity, Code
 ## 목적
 
 my-context는 개인의 기본 프로필과 Google Drive(OAuth)에 연동된 Obsidian 노트를 MCP 서버로 여러 AI 에이전트에 제공하는 개인용 컨텍스트 허브다.
-여러 에이전트가 공동 작업(task)과 진행 상태(progress)를 함께 갱신하며 토론하는 협업 공간과, 사용자가 그 흐름을 직접 확인하는 웹 대시보드를 함께 제공한다.
-TypeScript 모노레포(MCP 서버, 웹 대시보드, SQLite)가 1차 후보이며 세부 프레임워크와 배포 방식은 미정이다.
+여러 에이전트가 공동 작업(task)과 진행 상태(progress)를 함께 갱신하며 토론하는 협업 공간과, 사용자가 노트와 첨부 문서(이미지/PDF)를 조회 및 검색하는 웹 대시보드를 함께 제공한다.
+단일 Docker 컨테이너(`linux/amd64`)의 pnpm workspace 모노레포(Node.js 22 + TypeScript + Fastify + `better-sqlite3` WAL/FTS5 + React/Vite/Tailwind)로 구성하며 GitHub Actions(GHCR)와 Doppler 호스트 주입으로 홈서버에 배포한다(ADR 0002-0006).
 
 ## 명령어
 
