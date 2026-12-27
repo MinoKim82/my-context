@@ -321,6 +321,10 @@ describe('MCP Streamable HTTP stateless endpoint (/mcp)', () => {
       { label: 'missing Authorization header' },
       { label: 'invalid scheme', headers: { authorization: 'Basic dXNlcjpwYXNz' } },
       { label: 'empty bearer token', headers: { authorization: 'Bearer   ' } },
+      {
+        label: 'extra argument after bearer token',
+        headers: { authorization: 'Bearer token-revoked extra' },
+      },
       { label: 'unregistered token', headers: { authorization: 'Bearer unknown-token' } },
       { label: 'revoked token', headers: { authorization: 'Bearer token-revoked' } },
     ];
@@ -338,11 +342,195 @@ describe('MCP Streamable HTTP stateless endpoint (/mcp)', () => {
       });
 
       expect(res.statusCode, testCase.label).toBe(401);
+      expect(res.headers['www-authenticate'], testCase.label).toBe('Bearer');
       expect(res.json(), testCase.label).toMatchObject({
         error: {
           code: 'UNAUTHORIZED',
         },
       });
     }
+  });
+
+  it('handles scopes_json corruption with 401 fail-closed and deduplicates valid scopes', async () => {
+    db = openDatabase(':memory:');
+    const now = new Date().toISOString();
+    const insertRaw = db.raw.prepare(`
+      INSERT INTO agent_tokens (
+        id,
+        agent_id,
+        name,
+        token_hash,
+        scopes_json,
+        created_at,
+        last_used_at,
+        revoked_at
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
+    `);
+
+    insertRaw.run(
+      'tok-bad-json',
+      'agent-bad-json',
+      'Bad JSON',
+      sha256Hex('token-bad-json'),
+      '{not-json',
+      now,
+    );
+    insertRaw.run(
+      'tok-non-array',
+      'agent-non-array',
+      'Non Array',
+      sha256Hex('token-non-array'),
+      JSON.stringify({ scope: 'context:read' }),
+      now,
+    );
+    insertRaw.run(
+      'tok-invalid-scope',
+      'agent-invalid-scope',
+      'Invalid Scope',
+      sha256Hex('token-invalid-scope'),
+      JSON.stringify(['context:read', 'admin:all']),
+      now,
+    );
+    insertRaw.run(
+      'tok-dup-scopes',
+      'agent-dup',
+      'Duplicate Scopes',
+      sha256Hex('token-dup-scopes'),
+      JSON.stringify(['context:read', 'context:read', 'collab:write', 'context:read']),
+      now,
+    );
+
+    const app = buildApp({ db, config: loadConfig({ NODE_ENV: 'test' }) });
+    appsToClose.push(app);
+
+    const rpcBody = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} };
+    for (const rawToken of ['token-bad-json', 'token-non-array', 'token-invalid-scope']) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: {
+          authorization: `Bearer ${rawToken}`,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        payload: rpcBody,
+      });
+      expect(res.statusCode, rawToken).toBe(401);
+      expect(res.headers['www-authenticate'], rawToken).toBe('Bearer');
+    }
+
+    const { client, transport } = createMcpClient('client-dup', 'token-dup-scopes', () => app);
+    clientsToClose.push(client);
+    await client.connect(transport);
+
+    const res = await client.callTool({ name: 'whoami', arguments: {} });
+    expect(parseWhoamiPayload(res)).toEqual({
+      agentId: 'agent-dup',
+      scopes: ['context:read', 'collab:write'],
+      status: 'ok',
+    });
+  });
+
+  it('accepts case-insensitive bearer scheme with multiple spaces and ignores spoofed whoami args', async () => {
+    db = openDatabase(':memory:');
+    insertAgentToken(db, {
+      id: 'tok-boundary',
+      agentId: 'real-agent',
+      name: 'Boundary Agent',
+      rawToken: 'token-boundary',
+      scopes: ['context:read'],
+    });
+
+    const app = buildApp({ db, config: loadConfig({ NODE_ENV: 'test' }) });
+    appsToClose.push(app);
+
+    const transport = new StreamableHTTPClientTransport(MCP_TEST_URL, {
+      fetch: createInjectFetch(() => app),
+      requestInit: {
+        headers: {
+          Authorization: 'bearer    token-boundary',
+        },
+      },
+    });
+    const client = new Client({ name: 'client-boundary', version: '0.1.0' });
+    clientsToClose.push(client);
+
+    await client.connect(transport);
+    const callResult = await client.callTool({
+      name: 'whoami',
+      arguments: { agentId: 'spoofed' },
+    });
+
+    expect(parseWhoamiPayload(callResult)).toEqual({
+      agentId: 'real-agent',
+      scopes: ['context:read'],
+      status: 'ok',
+    });
+  });
+
+  it('returns stateless JSON response without mcp-session-id and 500 when authenticate throws', async () => {
+    db = openDatabase(':memory:');
+    insertAgentToken(db, {
+      id: 'tok-stateless',
+      agentId: 'stateless-agent',
+      name: 'Stateless Agent',
+      rawToken: 'token-stateless',
+      scopes: ['context:read'],
+    });
+
+    const app = buildApp({ db, config: loadConfig({ NODE_ENV: 'test' }) });
+    appsToClose.push(app);
+
+    const initRes = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: 'Bearer token-stateless',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'raw-test', version: '0.1.0' },
+        },
+      },
+    });
+
+    expect(initRes.statusCode).toBe(200);
+    expect(initRes.headers['mcp-session-id']).toBeUndefined();
+    expect(String(initRes.headers['content-type'])).toContain('application/json');
+
+    const failingApp = buildApp({
+      db,
+      config: loadConfig({ NODE_ENV: 'test' }),
+      mcpAuthenticate: async () => {
+        throw new Error('auth backend failure');
+      },
+    });
+    appsToClose.push(failingApp);
+
+    const errRes = await failingApp.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: 'Bearer token-stateless',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      payload: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    });
+
+    expect(errRes.statusCode).toBe(500);
+    expect(errRes.json()).toEqual({
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: 'Internal server error',
+      },
+    });
   });
 });
