@@ -1,7 +1,9 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { McpAuthContext } from './types.js';
+import { registerMcpResources } from './resources.js';
+import { registerMcpTools } from './tools.js';
+import type { McpAuthContext, McpServices } from './types.js';
 
-export function createMcpServer(authContext: McpAuthContext): McpServer {
+export function createMcpServer(authContext: McpAuthContext, services?: McpServices): McpServer {
   const server = new McpServer({
     name: 'my-context',
     version: '0.1.0',
@@ -25,6 +27,11 @@ export function createMcpServer(authContext: McpAuthContext): McpServer {
       ],
     }),
   );
+
+  if (services) {
+    registerMcpResources(server, authContext, services);
+    registerMcpTools(server, authContext, services);
+  }
 
   return server;
 }

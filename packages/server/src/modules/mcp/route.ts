@@ -2,10 +2,11 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { AppError, serializeError } from '@my-context/shared';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createMcpServer } from './server.js';
-import type { McpAuthenticator } from './types.js';
+import type { McpAuthenticator, McpServices } from './types.js';
 
 export interface RegisterMcpRoutesOptions {
   authenticate: McpAuthenticator;
+  services?: McpServices;
 }
 
 const BEARER_HEADER_REGEX = /^Bearer +(\S+)$/i;
@@ -26,7 +27,7 @@ function sendMethodNotAllowed(_request: FastifyRequest, reply: FastifyReply) {
 }
 
 export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRoutesOptions): void {
-  const { authenticate } = options;
+  const { authenticate, services } = options;
 
   app.post('/mcp', async (request, reply) => {
     const token = extractBearerToken(request.headers.authorization);
@@ -51,7 +52,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
         .send(serialized.body);
     }
 
-    const server = createMcpServer(authContext);
+    const server = createMcpServer(authContext, services);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
