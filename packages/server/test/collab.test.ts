@@ -132,6 +132,7 @@ describe('collab service', () => {
         progressPct: 40,
         actorId: 'codex',
       });
+      const eventsBeforeConflict = collab.listUpdates().events.length;
 
       const conflict = expectAppError(
         () =>
@@ -151,6 +152,29 @@ describe('collab service', () => {
         currentRevision: 2,
         latestSnapshot: firstUpdate,
       });
+      expect(collab.listUpdates().events).toHaveLength(eventsBeforeConflict);
+    });
+
+    it('rejects no-op updateTask without incrementing revision or recording activity', () => {
+      const created = collab.createTask({
+        project: 'my-context',
+        title: 'No-op target',
+        actorId: 'claude-code',
+      });
+      const eventsBefore = collab.listUpdates().events.length;
+
+      expectAppError(
+        () =>
+          collab.updateTask({
+            taskId: created.id,
+            expectedRevision: 1,
+            actorId: 'codex',
+          }),
+        'VALIDATION_ERROR',
+      );
+
+      expect(collab.getTask(created.id).revision).toBe(1);
+      expect(collab.listUpdates().events).toHaveLength(eventsBefore);
     });
 
     it('returns NOT_FOUND when getting or updating a non-existent task', () => {
@@ -251,7 +275,7 @@ describe('collab service', () => {
       ]);
     });
 
-    it('rejects appendProgress when taskId does not exist', () => {
+    it('rejects appendProgress when taskId does not exist or belongs to another project', () => {
       expectAppError(
         () =>
           collab.appendProgress({
@@ -263,8 +287,26 @@ describe('collab service', () => {
         'NOT_FOUND',
       );
 
+      const task = collab.createTask({
+        project: 'alpha',
+        title: 'Alpha only task',
+        actorId: 'codex',
+      });
+      const eventsBefore = collab.listUpdates().events.length;
+
+      expectAppError(
+        () =>
+          collab.appendProgress({
+            project: 'beta',
+            taskId: task.id,
+            summary: 'Mismatched project',
+            actorId: 'codex',
+          }),
+        'VALIDATION_ERROR',
+      );
+
       expect(collab.listProgress()).toEqual([]);
-      expect(collab.listUpdates().events).toEqual([]);
+      expect(collab.listUpdates().events).toHaveLength(eventsBefore);
     });
   });
 
@@ -327,6 +369,70 @@ describe('collab service', () => {
       );
     });
 
+    it('preserves markdown indentation in bodyMd and validates taskId and project on createThread', () => {
+      const task = collab.createTask({
+        project: 'alpha',
+        title: 'Alpha task',
+        actorId: 'codex',
+      });
+      const eventsBefore = collab.listUpdates().events.length;
+
+      expectAppError(
+        () =>
+          collab.createThread({
+            project: 'alpha',
+            taskId: 'missing-task',
+            title: 'Missing task ref',
+            bodyMd: 'body',
+            actorId: 'codex',
+          }),
+        'NOT_FOUND',
+      );
+
+      expectAppError(
+        () =>
+          collab.createThread({
+            project: 'beta',
+            taskId: task.id,
+            title: 'Wrong project ref',
+            bodyMd: 'body',
+            actorId: 'codex',
+          }),
+        'VALIDATION_ERROR',
+      );
+
+      expect(collab.listThreads()).toEqual([]);
+      expect(collab.listUpdates().events).toHaveLength(eventsBefore);
+
+      const indentedInitial = '    const x = 1;\n    return x;\n';
+      const created = collab.createThread({
+        project: 'alpha',
+        taskId: task.id,
+        title: 'Indented code block',
+        bodyMd: indentedInitial,
+        actorId: 'codex',
+      });
+      expect(created.comments[0]?.bodyMd).toBe(indentedInitial);
+
+      const indentedReply = '  - nested item\n    - deeper item';
+      const reply = collab.addComment({
+        threadId: created.thread.id,
+        bodyMd: indentedReply,
+        actorId: 'claude-code',
+      });
+      expect(reply.bodyMd).toBe(indentedReply);
+
+      expectAppError(
+        () =>
+          collab.addComment({
+            threadId: created.thread.id,
+            bodyMd: '   \n\t  ',
+            actorId: 'claude-code',
+          }),
+        'VALIDATION_ERROR',
+      );
+    });
+
     it('resolves and archives threads with optimistic locking and CONFLICT snapshot', () => {
       const { thread } = collab.createThread({
         project: 'my-context',
@@ -345,6 +451,7 @@ describe('collab service', () => {
       expect(resolved.status).toBe('resolved');
       expect(resolved.revision).toBe(2);
       expect(resolved.decisionSummary).toBe('Use exponential backoff up to 3 retries.');
+      const eventsBeforeConflict = collab.listUpdates().events.length;
 
       const conflict = expectAppError(
         () =>
@@ -363,6 +470,7 @@ describe('collab service', () => {
         currentRevision: 2,
         latestSnapshot: resolved,
       });
+      expect(collab.listUpdates().events).toHaveLength(eventsBeforeConflict);
 
       const archived = collab.resolveThread({
         threadId: thread.id,
@@ -440,11 +548,20 @@ describe('collab service', () => {
       expect(alphaOnly.events.map((e) => e.entityType)).toEqual(['task', 'progress_log']);
 
       const commentsAndThreads = collab.listUpdates({
-        entityTypes: ['discussion_thread', 'discussion_comment'],
+        entityTypes: ['discussion_thread', 'discussion_comment', 'discussion_thread'],
       });
       expect(commentsAndThreads.events.map((e) => e.seq)).toEqual([3, 4, 5]);
 
-      // Filter by sinceIso using explicit timestamps
+      // Empty result without sinceSeq returns current MAX(seq)
+      const emptyForUnknownProject = collab.listUpdates({ project: 'non-existent-project' });
+      expect(emptyForUnknownProject.events).toEqual([]);
+      expect(emptyForUnknownProject.nextSeq).toBe(5);
+
+      const emptyEntityTypes = collab.listUpdates({ entityTypes: [] });
+      expect(emptyEntityTypes.events).toEqual([]);
+      expect(emptyEntityTypes.nextSeq).toBe(5);
+
+      // Filter by sinceIso using UTC without milliseconds, timezone offset, and invalid formats
       db.appendActivityEvent({
         entityType: 'task',
         entityId: 'future-task',
@@ -452,16 +569,28 @@ describe('collab service', () => {
         action: 'created',
         actorId: 'codex',
         summary: 'Future event',
-        createdAt: '2099-01-01T00:00:00.000Z',
+        createdAt: '2099-01-01T00:00:00.500Z',
       });
 
-      const futureOnly = collab.listUpdates({ sinceIso: '2098-01-01T00:00:00.000Z' });
-      expect(futureOnly.events).toHaveLength(1);
-      expect(futureOnly.events[0]?.entityId).toBe('future-task');
-      expect(futureOnly.nextSeq).toBe(6);
+      const utcNoMs = collab.listUpdates({ sinceIso: '2099-01-01T00:00:00Z' });
+      expect(utcNoMs.events.map((e) => e.entityId)).toEqual(['future-task']);
+      expect(utcNoMs.nextSeq).toBe(6);
+
+      // 2099-01-01T09:00:00+09:00 === 2099-01-01T00:00:00.000Z <= 2099-01-01T00:00:00.500Z
+      const offsetIncluded = collab.listUpdates({ sinceIso: '2099-01-01T09:00:00+09:00' });
+      expect(offsetIncluded.events.map((e) => e.entityId)).toEqual(['future-task']);
+
+      // 2099-01-01T09:00:01+09:00 === 2099-01-01T00:00:01.000Z > 2099-01-01T00:00:00.500Z
+      const offsetExcluded = collab.listUpdates({ sinceIso: '2099-01-01T09:00:01+09:00' });
+      expect(offsetExcluded.events).toEqual([]);
+      expect(offsetExcluded.nextSeq).toBe(6);
+
+      for (const badIso of ['not-a-date', '2099-01-01', '2099-01-01 00:00:00']) {
+        expectAppError(() => collab.listUpdates({ sinceIso: badIso }), 'VALIDATION_ERROR');
+      }
     });
 
-    it('returns only active tasks and open threads in getCollabSummary', () => {
+    it('returns only active tasks and open threads in getCollabSummary and supports project filter', () => {
       const todoTask = collab.createTask({
         project: 'my-context',
         title: 'Todo task',
@@ -478,6 +607,12 @@ describe('collab service', () => {
         project: 'my-context',
         title: 'Blocked task',
         status: 'blocked',
+        actorId: 'codex',
+      });
+      const otherProjectTask = collab.createTask({
+        project: 'other-project',
+        title: 'Other active task',
+        status: 'in_progress',
         actorId: 'codex',
       });
       collab.createTask({
@@ -499,6 +634,12 @@ describe('collab service', () => {
         bodyMd: 'Still discussing',
         actorId: 'claude-code',
       });
+      const otherProjectThread = collab.createThread({
+        project: 'other-project',
+        title: 'Other open thread',
+        bodyMd: 'Other discussion',
+        actorId: 'claude-code',
+      });
       const toResolve = collab.createThread({
         project: 'my-context',
         title: 'Resolved thread',
@@ -514,15 +655,27 @@ describe('collab service', () => {
 
       const summary = collab.getCollabSummary();
       expect(summary.activeTasks.map((t) => t.id)).toEqual([
+        otherProjectTask.id,
         blockedTask.id,
         inProgressTask.id,
         todoTask.id,
       ]);
-      expect(summary.openThreads.map((t) => t.id)).toEqual([openThread.thread.id]);
+      expect(summary.openThreads.map((t) => t.id)).toEqual([
+        otherProjectThread.thread.id,
+        openThread.thread.id,
+      ]);
       expect(summary.latestSeq).toBeGreaterThan(0);
       expect(Number.isNaN(Date.parse(summary.generatedAt))).toBe(false);
 
-      const limited = collab.getCollabSummary({ limit: 2 });
+      const projectSummary = collab.getCollabSummary({ project: 'my-context' });
+      expect(projectSummary.activeTasks.map((t) => t.id)).toEqual([
+        blockedTask.id,
+        inProgressTask.id,
+        todoTask.id,
+      ]);
+      expect(projectSummary.openThreads.map((t) => t.id)).toEqual([openThread.thread.id]);
+
+      const limited = collab.getCollabSummary({ project: 'my-context', limit: 2 });
       expect(limited.activeTasks).toHaveLength(2);
       expect(limited.openThreads).toHaveLength(1);
     });
