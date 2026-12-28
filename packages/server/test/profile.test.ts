@@ -1,5 +1,5 @@
 import { AppError, PROFILE_SECTION_SLUGS, type ProfileSectionSlug } from '@my-context/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_PROFILE_SECTION_TITLES,
   type ProfileService,
@@ -76,6 +76,7 @@ describe('profile service', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     db.close();
   });
 
@@ -192,29 +193,100 @@ describe('profile service', () => {
       expect(appErr.details).toEqual({ current: v2 });
     }
 
+    // Passing expectedUpdatedAt: null on an already-saved section must also fail with CONFLICT
+    try {
+      service.upsertSection({
+        slug: 'rules',
+        contentMd: 'overwrite as new',
+        actorId: 'agent-a',
+        expectedUpdatedAt: null,
+      });
+      expect.unreachable('Expected CONFLICT error');
+    } catch (err) {
+      expect(err).toBeInstanceOf(AppError);
+      const appErr = err as AppError;
+      expect(appErr.code).toBe('CONFLICT');
+      expect(appErr.statusCode).toBe(409);
+      expect(appErr.details).toEqual({ current: v2 });
+    }
+
     // Only the two successful writes should have recorded activity events
     expect(getActivityEvents(db)).toHaveLength(2);
   });
 
-  it('rejects invalid section slugs with VALIDATION_ERROR', () => {
-    expect(() => {
-      service.upsertSection({
-        slug: 'unknown_slug' as ProfileSectionSlug,
-        contentMd: 'bad',
-        actorId: 'user-web',
-      });
-    }).toThrowError(AppError);
+  it('guarantees monotonic updatedAt within the same millisecond using fake timers', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-28T12:00:00.000Z'));
 
-    try {
-      service.upsertSection({
-        slug: 'unknown_slug' as ProfileSectionSlug,
-        contentMd: 'bad',
-        actorId: 'user-web',
-      });
-    } catch (err) {
-      expect((err as AppError).code).toBe('VALIDATION_ERROR');
-      expect((err as AppError).statusCode).toBe(400);
+    const first = service.upsertSection({
+      slug: 'preferences',
+      contentMd: 'v1',
+      actorId: 'user-web',
+    });
+    const second = service.upsertSection({
+      slug: 'preferences',
+      contentMd: 'v2',
+      actorId: 'user-web',
+      expectedUpdatedAt: first.updatedAt,
+    });
+
+    expect(first.updatedAt).toBe('2026-12-28T12:00:00.000Z');
+    expect(second.updatedAt).toBe('2026-12-28T12:00:00.001Z');
+  });
+
+  it('rejects invalid slugs, empty titles, and blank actorIds, and trims actorId in events', () => {
+    for (const invalidCall of [
+      () =>
+        service.upsertSection({
+          slug: 'unknown_slug' as ProfileSectionSlug,
+          contentMd: 'bad',
+          actorId: 'user-web',
+        }),
+      () =>
+        service.upsertSection({
+          slug: 'identity',
+          title: '   ',
+          contentMd: 'bad',
+          actorId: 'user-web',
+        }),
+      () =>
+        service.upsertSection({
+          slug: 'identity',
+          contentMd: 'bad',
+          actorId: '   ',
+        }),
+      () =>
+        service.pinNote({
+          driveFileId: 'note-1',
+          actorId: '  ',
+        }),
+      () =>
+        service.unpinNote({
+          driveFileId: 'note-1',
+          actorId: '',
+        }),
+      () =>
+        service.reorderPins({
+          driveFileIds: [],
+          actorId: '\t\n',
+        }),
+    ]) {
+      try {
+        invalidCall();
+        expect.unreachable('Expected VALIDATION_ERROR');
+      } catch (err) {
+        expect(err).toBeInstanceOf(AppError);
+        expect((err as AppError).code).toBe('VALIDATION_ERROR');
+        expect((err as AppError).statusCode).toBe(400);
+      }
     }
+
+    service.upsertSection({
+      slug: 'identity',
+      contentMd: 'trimmed actor',
+      actorId: '  user-web  ',
+    });
+    expect(getActivityEvents(db)[0]?.actor_id).toBe('user-web');
   });
 
   it('pins active notes with incrementing sortOrder and handles duplicate pins idempotently', () => {
@@ -251,12 +323,12 @@ describe('profile service', () => {
     const events = getActivityEvents(db);
     expect(events).toHaveLength(2);
     expect(events[0]).toMatchObject({
-      entity_type: 'profile',
+      entity_type: 'pinned_note',
       entity_id: 'note-1',
       action: 'note_pinned',
     });
     expect(events[1]).toMatchObject({
-      entity_type: 'profile',
+      entity_type: 'pinned_note',
       entity_id: 'note-2',
       action: 'note_pinned',
     });
@@ -327,75 +399,109 @@ describe('profile service', () => {
     expect(withContent.pinnedNotes[0]?.contentMd).toBe('# One\nBody text');
   });
 
-  it('reorders pinned notes atomically and rejects unregistered or duplicate IDs', () => {
+  it('reorders pinned notes atomically, handles partial/empty/trashed pins, and rolls back on error', () => {
     seedVaultFile(db, { driveFileId: 'n1', path: 'a.md', name: 'a.md' });
     seedVaultFile(db, { driveFileId: 'n2', path: 'b.md', name: 'b.md' });
     seedVaultFile(db, { driveFileId: 'n3', path: 'c.md', name: 'c.md' });
+    seedVaultFile(db, { driveFileId: 'n4', path: 'd.md', name: 'd.md' });
 
     service.pinNote({ driveFileId: 'n1', actorId: 'user-web' });
     service.pinNote({ driveFileId: 'n2', actorId: 'user-web' });
     service.pinNote({ driveFileId: 'n3', actorId: 'user-web' });
+    service.pinNote({ driveFileId: 'n4', actorId: 'user-web' });
 
+    // Trash n2 after pinning so active pins are [n1, n3, n4] and inactive pin is [n2]
+    db.raw.prepare('UPDATE vault_files SET trashed = 1 WHERE drive_file_id = ?').run('n2');
+
+    // Full active reorder places active pins at 0..2 and pushes trashed pin n2 behind them
     const reordered = service.reorderPins({
-      driveFileIds: ['n3', 'n1', 'n2'],
-      actorId: 'user-web',
+      driveFileIds: ['n4', 'n1', 'n3'],
+      actorId: '  user-web  ',
     });
     expect(reordered.map((item) => ({ id: item.driveFileId, order: item.sortOrder }))).toEqual([
-      { id: 'n3', order: 0 },
+      { id: 'n4', order: 0 },
       { id: 'n1', order: 1 },
-      { id: 'n2', order: 2 },
+      { id: 'n3', order: 2 },
     ]);
 
-    const bundle = service.getProfileBundle();
-    expect(bundle.pinnedNotes.map((item) => item.driveFileId)).toEqual(['n3', 'n1', 'n2']);
+    const rawOrders = db.raw
+      .prepare('SELECT drive_file_id, sort_order FROM pinned_notes ORDER BY sort_order ASC')
+      .all() as Array<{ drive_file_id: string; sort_order: number }>;
+    expect(rawOrders).toEqual([
+      { drive_file_id: 'n4', sort_order: 0 },
+      { drive_file_id: 'n1', sort_order: 1 },
+      { drive_file_id: 'n3', sort_order: 2 },
+      { drive_file_id: 'n2', sort_order: 3 },
+    ]);
 
-    // Unregistered ID should fail with VALIDATION_ERROR and leave order unchanged
-    try {
-      service.reorderPins({
-        driveFileIds: ['n1', 'unregistered-id'],
-        actorId: 'user-web',
-      });
-      expect.unreachable('Expected VALIDATION_ERROR');
-    } catch (err) {
-      expect(err).toBeInstanceOf(AppError);
-      expect((err as AppError).code).toBe('VALIDATION_ERROR');
-      expect((err as AppError).statusCode).toBe(400);
+    // Partial list moves specified IDs first and preserves remaining active pin order
+    const partial = service.reorderPins({
+      driveFileIds: ['n3'],
+      actorId: 'user-web',
+    });
+    expect(partial.map((item) => ({ id: item.driveFileId, order: item.sortOrder }))).toEqual([
+      { id: 'n3', order: 0 },
+      { id: 'n4', order: 1 },
+      { id: 'n1', order: 2 },
+    ]);
+
+    // Empty list keeps active order intact while recording reorder event
+    const emptyReorder = service.reorderPins({
+      driveFileIds: [],
+      actorId: 'user-web',
+    });
+    expect(emptyReorder.map((item) => item.driveFileId)).toEqual(['n3', 'n4', 'n1']);
+
+    const eventsBeforeError = getActivityEvents(db);
+    expect(eventsBeforeError[eventsBeforeError.length - 1]).toMatchObject({
+      entity_type: 'pinned_note',
+      entity_id: 'pinned_notes',
+      action: 'pins_reordered',
+      actor_id: 'user-web',
+    });
+
+    // Unregistered ID, inactive (trashed) ID, and duplicate ID all fail with VALIDATION_ERROR
+    for (const invalidIds of [
+      ['n1', 'unregistered-id'],
+      ['n1', 'n2'],
+      ['n1', 'n1'],
+    ]) {
+      try {
+        service.reorderPins({
+          driveFileIds: invalidIds,
+          actorId: 'user-web',
+        });
+        expect.unreachable(`Expected VALIDATION_ERROR for ${invalidIds.join(',')}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(AppError);
+        expect((err as AppError).code).toBe('VALIDATION_ERROR');
+        expect((err as AppError).statusCode).toBe(400);
+      }
     }
 
-    // Duplicate ID should fail with VALIDATION_ERROR
-    try {
-      service.reorderPins({
-        driveFileIds: ['n1', 'n1'],
-        actorId: 'user-web',
-      });
-      expect.unreachable('Expected VALIDATION_ERROR');
-    } catch (err) {
-      expect(err).toBeInstanceOf(AppError);
-      expect((err as AppError).code).toBe('VALIDATION_ERROR');
-      expect((err as AppError).statusCode).toBe(400);
-    }
-
-    // Order remains ['n3', 'n1', 'n2']
+    // Order and activity events remain unchanged after failed attempts
     expect(service.getProfileBundle().pinnedNotes.map((item) => item.driveFileId)).toEqual([
       'n3',
+      'n4',
       'n1',
-      'n2',
     ]);
+    expect(getActivityEvents(db)).toHaveLength(eventsBeforeError.length);
   });
 
-  it('unpins notes, records activity_events, and throws NOT_FOUND for missing pins', () => {
-    seedVaultFile(db, { driveFileId: 'n1', path: 'a.md', name: 'a.md' });
+  it('unpins notes, records pinned_note activity event with path, and throws NOT_FOUND for missing pins', () => {
+    seedVaultFile(db, { driveFileId: 'n1', path: 'projects/a.md', name: 'a.md' });
     service.pinNote({ driveFileId: 'n1', actorId: 'user-web' });
 
-    service.unpinNote({ driveFileId: 'n1', actorId: 'user-web' });
+    service.unpinNote({ driveFileId: 'n1', actorId: '  user-web  ' });
     expect(service.getProfileBundle().pinnedNotes).toEqual([]);
 
     const events = getActivityEvents(db);
     expect(events[events.length - 1]).toMatchObject({
-      entity_type: 'profile',
+      entity_type: 'pinned_note',
       entity_id: 'n1',
       action: 'note_unpinned',
       actor_id: 'user-web',
+      summary: "Unpinned note 'projects/a.md'",
     });
 
     try {
