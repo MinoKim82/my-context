@@ -1,6 +1,6 @@
 import { type McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { AppError } from '@my-context/shared';
-import { requireScope } from './errors.js';
+import { requireScope, runResource } from './errors.js';
 import type { McpAuthContext, McpServices } from './types.js';
 
 function decodeTemplatePathVariable(rawValue: string | string[] | undefined): string {
@@ -8,13 +8,18 @@ function decodeTemplatePathVariable(rawValue: string | string[] | undefined): st
   if (!joined || joined.trim().length === 0) {
     throw new AppError('VALIDATION_ERROR', 'Note path variable is required');
   }
+  let decoded: string;
   try {
-    return decodeURIComponent(joined);
+    decoded = decodeURIComponent(joined);
   } catch (err) {
     throw new AppError('VALIDATION_ERROR', 'Invalid percent-encoding in note path', {
       cause: err,
     });
   }
+  if (decoded.trim().length === 0) {
+    throw new AppError('VALIDATION_ERROR', 'Note path variable must not be blank');
+  }
+  return decoded;
 }
 
 export function registerMcpResources(
@@ -30,19 +35,20 @@ export function registerMcpResources(
       description: 'Structured profile sections and pinned note summaries.',
       mimeType: 'application/json',
     },
-    async (uri) => {
-      requireScope(authContext, 'context:read');
-      const bundle = services.profile.getProfileBundle({ includePinnedContent: false });
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: 'application/json',
-            text: JSON.stringify(bundle),
-          },
-        ],
-      };
-    },
+    async (uri) =>
+      runResource(() => {
+        requireScope(authContext, 'context:read');
+        const bundle = services.profile.getProfileBundle({ includePinnedContent: false });
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify(bundle),
+            },
+          ],
+        };
+      }),
   );
 
   server.registerResource(
@@ -53,20 +59,21 @@ export function registerMcpResources(
       description: 'Active Obsidian vault tree along with current Drive sync metadata.',
       mimeType: 'application/json',
     },
-    async (uri) => {
-      requireScope(authContext, 'context:read');
-      const tree = services.vault.getTree();
-      const syncStatus = services.vault.getSyncStatus();
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: 'application/json',
-            text: JSON.stringify({ tree, syncStatus }),
-          },
-        ],
-      };
-    },
+    async (uri) =>
+      runResource(() => {
+        requireScope(authContext, 'context:read');
+        const tree = services.vault.getTree();
+        const syncStatus = services.vault.getSyncStatus();
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify({ tree, syncStatus }),
+            },
+          ],
+        };
+      }),
   );
 
   server.registerResource(
@@ -77,20 +84,21 @@ export function registerMcpResources(
       description: 'Markdown note content, frontmatter, tags, links, and current revision.',
       mimeType: 'application/json',
     },
-    async (uri, variables) => {
-      requireScope(authContext, 'context:read');
-      const notePath = decodeTemplatePathVariable(variables.path);
-      const note = services.vault.readNote({ path: notePath });
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: 'application/json',
-            text: JSON.stringify(note),
-          },
-        ],
-      };
-    },
+    async (uri, variables) =>
+      runResource(() => {
+        requireScope(authContext, 'context:read');
+        const notePath = decodeTemplatePathVariable(variables.path);
+        const note = services.vault.readNote({ path: notePath });
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify(note),
+            },
+          ],
+        };
+      }),
   );
 
   server.registerResource(
@@ -101,18 +109,19 @@ export function registerMcpResources(
       description: 'Active tasks, open discussion threads, and latest activity sequence cursor.',
       mimeType: 'application/json',
     },
-    async (uri) => {
-      requireScope(authContext, 'context:read');
-      const summary = services.collab.getCollabSummary();
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: 'application/json',
-            text: JSON.stringify(summary),
-          },
-        ],
-      };
-    },
+    async (uri) =>
+      runResource(() => {
+        requireScope(authContext, 'context:read');
+        const summary = services.collab.getCollabSummary();
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify(summary),
+            },
+          ],
+        };
+      }),
   );
 }

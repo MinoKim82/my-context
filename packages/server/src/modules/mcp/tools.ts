@@ -257,7 +257,7 @@ export function registerMcpTools(
       description: 'Update a shared collaboration task with optimistic concurrency check.',
       inputSchema: {
         task_id: z.string(),
-        expected_revision: z.number().int(),
+        expected_revision: z.number().int().positive(),
         title: z.string().optional(),
         description_md: z.string().optional(),
         status: z.enum(TASK_STATUSES).optional(),
@@ -355,7 +355,7 @@ export function registerMcpTools(
       description: 'Resolve or archive a discussion thread with optimistic concurrency check.',
       inputSchema: {
         thread_id: z.string(),
-        expected_revision: z.number().int(),
+        expected_revision: z.number().int().positive(),
         decision_summary: z.string(),
         status: z.enum(['resolved', 'archived']).optional(),
       },

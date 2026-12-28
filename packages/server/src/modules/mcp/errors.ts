@@ -1,4 +1,4 @@
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { type CallToolResult, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { type AgentScope, AppError, serializeError } from '@my-context/shared';
 import { ZodError } from 'zod';
 import type { McpAuthContext } from './types.js';
@@ -14,15 +14,17 @@ export function requireScope(authContext: McpAuthContext, requiredScope: AgentSc
   }
 }
 
-export function formatToolError(err: unknown): CallToolResult {
-  const normalized =
-    err instanceof ZodError
-      ? new AppError('VALIDATION_ERROR', 'Invalid tool arguments', {
-          details: { issues: err.issues },
-        })
-      : err;
+function normalizeError(err: unknown, validationMessage: string): unknown {
+  if (err instanceof ZodError) {
+    return new AppError('VALIDATION_ERROR', validationMessage, {
+      details: { issues: err.issues },
+    });
+  }
+  return err;
+}
 
-  const serialized = serializeError(normalized);
+export function formatToolError(err: unknown): CallToolResult {
+  const serialized = serializeError(normalizeError(err, 'Invalid tool arguments'));
   return {
     isError: true,
     content: [
@@ -47,5 +49,19 @@ export async function runTool<T>(fn: () => T | Promise<T>): Promise<CallToolResu
     };
   } catch (err) {
     return formatToolError(err);
+  }
+}
+
+export async function runResource<T>(fn: () => T | Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof McpError) {
+      throw err;
+    }
+    const serialized = serializeError(normalizeError(err, 'Invalid resource parameters'));
+    const rpcCode =
+      serialized.statusCode >= 500 ? ErrorCode.InternalError : ErrorCode.InvalidParams;
+    throw new McpError(rpcCode, serialized.body.error.message, serialized.body);
   }
 }
