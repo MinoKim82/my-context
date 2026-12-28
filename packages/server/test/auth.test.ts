@@ -165,6 +165,12 @@ describe('auth module', () => {
       currentMs += 10 * 60 * 1000;
       expect(store.consume(fourth.state)).toBeNull();
       expect(store.size).toBe(0);
+
+      // Rejects open-redirect targets in redirectTo.
+      expect(() => store.issue({ redirectTo: 'https://evil.example.com' })).toThrow(AppError);
+      expect(() => store.issue({ redirectTo: '//evil.example.com/path' })).toThrow(AppError);
+      expect(() => store.issue({ redirectTo: '\\evil.example.com' })).toThrow(AppError);
+      expect(() => store.issue({ redirectTo: '/\\evil.example.com' })).toThrow(AppError);
     });
   });
 
@@ -230,6 +236,17 @@ describe('auth module', () => {
       expect(afterUpdate?.accessToken).toBe('rotated-access-secret');
       expect(afterUpdate?.refreshToken).toBe('plain-refresh-secret');
 
+      // Explicit refreshToken: null removes stored refresh token.
+      store.saveTokens({
+        email: 'owner@example.com',
+        accessToken: 'no-refresh-access',
+        refreshToken: null,
+        scope: 'openid email drive',
+        expiresAt,
+      });
+      expect(store.getDecryptedTokens()?.refreshToken).toBeNull();
+      expect(store.getStatus().hasRefreshToken).toBe(false);
+
       expect(store.deleteTokens()).toBe(true);
       expect(store.getStatus().connected).toBe(false);
     });
@@ -287,6 +304,64 @@ describe('auth module', () => {
       }
       expect(caughtError).toBeInstanceOf(AppError);
       expect((caughtError as AppError).code).toBe('UNAUTHORIZED');
+    });
+
+    it('deduplicates concurrent refreshes via single-flight and fails when disconnected or missing refresh token', async () => {
+      const currentMs = Date.parse('2026-12-28T12:00:00.000Z');
+      const store = new OAuthTokenStore(db, encryptionKeyHex, {
+        now: () => currentMs,
+      });
+
+      const refreshAccessToken = vi.fn<GoogleOAuthClient['refreshAccessToken']>();
+      const fakeClient: GoogleOAuthClient = {
+        createAuthorizationUrl,
+        exchangeCodeForTokens: vi.fn(),
+        refreshAccessToken,
+        fetchUserInfo: vi.fn(),
+      };
+      const clientConfig = { clientId: 'cid', clientSecret: 'csecret' };
+
+      // Not connected -> UNAUTHORIZED
+      await expect(store.getValidAccessToken(fakeClient, clientConfig)).rejects.toMatchObject({
+        code: 'UNAUTHORIZED',
+      });
+
+      // Expired without refresh token -> UNAUTHORIZED
+      store.saveTokens({
+        email: 'owner@example.com',
+        accessToken: 'expired-no-refresh',
+        refreshToken: null,
+        expiresAt: new Date(currentMs - 1000).toISOString(),
+      });
+      await expect(store.getValidAccessToken(fakeClient, clientConfig)).rejects.toMatchObject({
+        code: 'UNAUTHORIZED',
+      });
+
+      // Concurrent calls when expiring soon -> only one refreshAccessToken invocation
+      store.saveTokens({
+        email: 'owner@example.com',
+        accessToken: 'soon-expiring',
+        refreshToken: 'shared-refresh',
+        expiresAt: new Date(currentMs + 10 * 1000).toISOString(),
+      });
+
+      let resolveRefresh!: (value: { accessToken: string; expiresInSec: number }) => void;
+      refreshAccessToken.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+
+      const p1 = store.getValidAccessToken(fakeClient, clientConfig);
+      const p2 = store.getValidAccessToken(fakeClient, clientConfig);
+      expect(refreshAccessToken).toHaveBeenCalledTimes(1);
+
+      resolveRefresh({ accessToken: 'single-flight-access', expiresInSec: 3600 });
+      const [token1, token2] = await Promise.all([p1, p2]);
+      expect(token1).toBe('single-flight-access');
+      expect(token2).toBe('single-flight-access');
+      expect(refreshAccessToken).toHaveBeenCalledTimes(1);
     });
 
     it('fails explicitly when TOKEN_ENCRYPTION_KEY is missing', () => {
@@ -395,6 +470,32 @@ describe('auth module', () => {
       );
       expect(verifyOriginHeader(undefined, 'https://context.example.com')).toBe(false);
       expect(verifyOriginHeader('null', 'https://context.example.com')).toBe(false);
+      // Non-standard Origin headers containing path, query, trailing slash, or credentials.
+      expect(
+        verifyOriginHeader('https://context.example.com/path', 'https://context.example.com'),
+      ).toBe(false);
+      expect(
+        verifyOriginHeader('https://context.example.com/', 'https://context.example.com'),
+      ).toBe(false);
+      expect(
+        verifyOriginHeader('https://context.example.com?x=1', 'https://context.example.com'),
+      ).toBe(false);
+      expect(
+        verifyOriginHeader('https://user:pass@context.example.com', 'https://context.example.com'),
+      ).toBe(false);
+
+      // Invalid cookie token or non-finite maxAgeSec / TTL rejected.
+      expect(() =>
+        buildSessionCookieHeader('bad;\r\ntoken', { secure: true, maxAgeSec: 60 }),
+      ).toThrow(AppError);
+      expect(() =>
+        buildSessionCookieHeader('tok123', { secure: true, maxAgeSec: Number.POSITIVE_INFINITY }),
+      ).toThrow(AppError);
+      expect(() => new SessionService(db, { defaultTtlMs: Number.NaN })).toThrow(AppError);
+      const validSvc = new SessionService(db);
+      expect(() => validSvc.createSession('owner@example.com', Number.POSITIVE_INFINITY)).toThrow(
+        AppError,
+      );
     });
   });
 
@@ -452,11 +553,15 @@ describe('auth module', () => {
       });
       expect(tokenService.listTokens()[0]?.lastUsedAt).not.toBeNull();
 
-      // Revoking immediately invalidates MCP authentication.
+      // Revoking immediately invalidates MCP authentication and is idempotent on repeat calls.
       currentMs += 10_000;
       const revoked = tokenService.revokeToken(issued.id);
       expect(revoked.revokedAt).toBe('2026-12-28T12:00:10.000Z');
       expect(authenticate(issued.plainTextToken)).toBeNull();
+
+      currentMs += 20_000;
+      const revokedAgain = tokenService.revokeToken(issued.id);
+      expect(revokedAgain.revokedAt).toBe('2026-12-28T12:00:10.000Z');
     });
   });
 });
