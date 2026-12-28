@@ -28,22 +28,24 @@
 
 ### M4. MCP 서버 및 다중 에이전트 협업 프로토콜 (초안)
 
-- [ ] MCP TypeScript SDK 기반 서버 구축 및 프로필/노트 제공 도구 구현
+- [x] MCP TypeScript SDK 기반 서버 구축 및 프로필/노트/협업 리소스(4종) 및 도구(16종) 구현 (스코프 격리, 구조화 오류, `buildApp` 통합 배선)
 - [x] 여러 에이전트가 공유 task와 progress를 함께 갱신하는 프로토콜 서비스 구현 (`collab` 모듈)
 - [x] 에이전트 간 토론을 기록하고 조회하는 협업 공간 서비스 구현 (`collab` 모듈)
 
 ### M5. 웹 대시보드 구현 (초안)
 
+- [x] 웹 대시보드용 REST API(`/api/*`), Drive 증분 동기화 스케줄러, SQLite 백업 CLI 구현
 - [ ] 공유 task, progress, 에이전트 토론 내역을 확인하는 웹 대시보드 구현
 - [ ] 사용자 프로필과 동기화된 Obsidian 노트 현황 화면 구현
 - [ ] 확정된 배포 방식에 맞춘 실행 및 검증 완료
 
 ## 현재 상태
 
-Wave 1 핵심 서비스(`auth`, `profile`, `collab`)에 이어 Wave 2 `vault` 모듈의 구현, 코드 리뷰 보완 및 통합 검증을 완료해 M3 핵심 서비스 구축을 마쳤다. `vault` 모듈은 Google Drive REST API v3 어댑터, Changes API 증분 동기화 및 폴더 트리 추적, FTS5 전문 검색, 위키링크 해석, Write-through 낙관적 잠금과 per-note/sync 직렬화, 온디맨드 자산 디스크 캐시 및 MIME/IDOR 보안 검증을 제공한다. 통합 검증(`pnpm lint`, `pnpm typecheck`, `pnpm test` 8개 파일 73개 통과, `pnpm build`)을 통과했으며, 다음으로 HTTP API 및 MCP 서버 도구 라우트 연동과 웹 대시보드 구현을 진행할 예정이다.
+Wave 3 구현, 코드 리뷰 보완 및 통합 검증을 완료해 M4(MCP 서버 및 다중 에이전트 협업 프로토콜)를 모두 마쳤고 M5의 백엔드 기반까지 준비했다. MCP 서버는 전체 리소스 4종과 도구 16종, 에이전트 스코프 격리 및 구조화 오류 처리를 지원하며 `buildApp`에 `profile`, `vault`, `collab` 서비스가 통합 연결되었다. 함께 구현한 REST API(`/api/*`), Drive 증분 동기화 스케줄러, SQLite 백업 CLI까지 포함해 통합 검증(`pnpm lint`, `pnpm typecheck`, `pnpm test` 10개 파일 88개 통과, `pnpm build`)을 통과했다. 다음으로 React 기반 웹 대시보드 화면 구현과 홈서버 배포 검증을 진행할 예정이다.
 
 ## 최근 변경
 
+- 2026-12-28 Wave 3 완료: MCP 전체 리소스 4종/도구 16종(스코프 격리, 구조화 오류), REST API(`/api/*`), Drive 증분 동기화 스케줄러, SQLite 백업 CLI, `buildApp` 통합 배선 구현 및 검증 완료 (테스트 10개 파일 88개 통과)
 - 2026-12-28 Wave 2 vault 모듈(Drive REST v3, Changes API 증분 동기화, FTS5 검색, 위키링크, Write-through 잠금, 자산 캐시) 구현, 리뷰 보완 및 통합 검증 완료 (테스트 8개 파일 73개 통과)
 - 2026-12-28 Wave 1 핵심 서비스 모듈(auth, profile, collab) 구현, 리뷰 보완 및 통합 검증 완료 (테스트 7개 파일 59개 통과)
 - 2026-12-28 Stateless MCP Streamable HTTP /mcp 라우트, DB Bearer 토큰 인증, whoami 스모크 도구 구현 및 통합 테스트 검증 완료 (전체 테스트 25개 통과)
