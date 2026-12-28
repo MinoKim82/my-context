@@ -8,6 +8,7 @@ import {
   type TaskStatus,
   type ThreadStatus,
 } from '@my-context/shared';
+import { z } from 'zod';
 import type { ActivityEventRecord, DatabaseHandle } from '../storage/db.js';
 
 export interface TaskRecord {
@@ -235,6 +236,7 @@ interface ActivityEventRow {
 const VALID_TASK_STATUS_SET = new Set<string>(TASK_STATUSES);
 const VALID_THREAD_STATUS_SET = new Set<string>(THREAD_STATUSES);
 const VALID_ENTITY_TYPE_SET = new Set<string>(ACTIVITY_ENTITY_TYPES);
+const ISO_DATETIME_SCHEMA = z.string().datetime({ offset: true });
 
 function mapTaskRow(row: TaskRow): TaskRecord {
   return {
@@ -310,6 +312,26 @@ function requireNonEmpty(value: string, field: string): string {
     throw new AppError('VALIDATION_ERROR', `${field} must not be empty`);
   }
   return trimmed;
+}
+
+function requireNonEmptyPreserving(value: string, field: string): string {
+  if (value.trim().length === 0) {
+    throw new AppError('VALIDATION_ERROR', `${field} must not be empty`);
+  }
+  return value;
+}
+
+function normalizeSinceIso(value: string): string {
+  const trimmed = requireNonEmpty(value, 'sinceIso');
+  const parsed = ISO_DATETIME_SCHEMA.safeParse(trimmed);
+  if (!parsed.success) {
+    throw new AppError('VALIDATION_ERROR', `Invalid ISO-8601 timestamp: ${trimmed}`);
+  }
+  const parsedMs = Date.parse(parsed.data);
+  if (Number.isNaN(parsedMs)) {
+    throw new AppError('VALIDATION_ERROR', `Invalid ISO-8601 timestamp: ${trimmed}`);
+  }
+  return new Date(parsedMs).toISOString();
 }
 
 function validateTaskStatus(status: string): TaskStatus {
@@ -564,6 +586,10 @@ export function createCollabService(db: DatabaseHandle): CollabService {
         setParams.push(validateProgressPct(input.progressPct));
       }
 
+      if (setClauses.length === 0) {
+        throw new AppError('VALIDATION_ERROR', 'At least one updatable field is required');
+      }
+
       return db.transaction(() => {
         const now = new Date().toISOString();
         setClauses.push('revision = revision + 1', 'updated_by = ?', 'updated_at = ?');
@@ -620,7 +646,13 @@ export function createCollabService(db: DatabaseHandle): CollabService {
 
       return db.transaction(() => {
         if (taskId !== null) {
-          getTaskOrThrow(taskId);
+          const task = getTaskOrThrow(taskId);
+          if (task.project !== project) {
+            throw new AppError(
+              'VALIDATION_ERROR',
+              `Task ${taskId} belongs to project "${task.project}", not "${project}"`,
+            );
+          }
         }
 
         const id = randomUUID();
@@ -722,7 +754,7 @@ export function createCollabService(db: DatabaseHandle): CollabService {
     createThread(input: CreateThreadInput): DiscussionThreadWithComments {
       const project = requireNonEmpty(input.project, 'project');
       const title = requireNonEmpty(input.title, 'title');
-      const bodyMd = requireNonEmpty(input.bodyMd, 'bodyMd');
+      const bodyMd = requireNonEmptyPreserving(input.bodyMd, 'bodyMd');
       const actorId = requireNonEmpty(input.actorId, 'actorId');
       const taskId =
         input.taskId !== undefined && input.taskId !== null
@@ -731,7 +763,13 @@ export function createCollabService(db: DatabaseHandle): CollabService {
 
       return db.transaction(() => {
         if (taskId !== null) {
-          getTaskOrThrow(taskId);
+          const task = getTaskOrThrow(taskId);
+          if (task.project !== project) {
+            throw new AppError(
+              'VALIDATION_ERROR',
+              `Task ${taskId} belongs to project "${task.project}", not "${project}"`,
+            );
+          }
         }
 
         const threadId = randomUUID();
@@ -782,7 +820,7 @@ export function createCollabService(db: DatabaseHandle): CollabService {
 
     addComment(input: AddCommentInput): DiscussionCommentRecord {
       const threadId = requireNonEmpty(input.threadId, 'threadId');
-      const bodyMd = requireNonEmpty(input.bodyMd, 'bodyMd');
+      const bodyMd = requireNonEmptyPreserving(input.bodyMd, 'bodyMd');
       const actorId = requireNonEmpty(input.actorId, 'actorId');
 
       return db.transaction(() => {
@@ -880,12 +918,8 @@ export function createCollabService(db: DatabaseHandle): CollabService {
       }
 
       if (input.sinceIso !== undefined) {
-        const trimmedIso = requireNonEmpty(input.sinceIso, 'sinceIso');
-        if (Number.isNaN(Date.parse(trimmedIso))) {
-          throw new AppError('VALIDATION_ERROR', `Invalid ISO timestamp: ${trimmedIso}`);
-        }
         conditions.push('created_at >= ?');
-        params.push(trimmedIso);
+        params.push(normalizeSinceIso(input.sinceIso));
       }
 
       if (input.project !== undefined) {
@@ -896,20 +930,25 @@ export function createCollabService(db: DatabaseHandle): CollabService {
       const limit = normalizeLimit(input.limit, 100, 500);
 
       if (input.entityTypes !== undefined) {
-        if (input.entityTypes.length === 0) {
+        const uniqueEntityTypes = Array.from(new Set(input.entityTypes));
+        if (uniqueEntityTypes.length === 0) {
+          const nextSeq =
+            input.sinceSeq !== undefined
+              ? input.sinceSeq
+              : (selectLatestSeqStmt.get() as { latest_seq: number }).latest_seq;
           return {
             events: [],
-            nextSeq: input.sinceSeq ?? 0,
+            nextSeq,
           };
         }
-        for (const entityType of input.entityTypes) {
+        for (const entityType of uniqueEntityTypes) {
           if (!VALID_ENTITY_TYPE_SET.has(entityType)) {
             throw new AppError('VALIDATION_ERROR', `Invalid entityType: ${entityType}`);
           }
         }
-        const placeholders = input.entityTypes.map(() => '?').join(', ');
+        const placeholders = uniqueEntityTypes.map(() => '?').join(', ');
         conditions.push(`entity_type IN (${placeholders})`);
-        params.push(...input.entityTypes);
+        params.push(...uniqueEntityTypes);
       }
 
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -924,7 +963,14 @@ export function createCollabService(db: DatabaseHandle): CollabService {
       const rows = db.raw.prepare(sql).all(...params, limit) as ActivityEventRow[];
       const events = rows.map(mapActivityEventRow);
       const lastEvent = events[events.length - 1];
-      const nextSeq = lastEvent !== undefined ? lastEvent.seq : (input.sinceSeq ?? 0);
+      let nextSeq: number;
+      if (lastEvent !== undefined) {
+        nextSeq = lastEvent.seq;
+      } else if (input.sinceSeq !== undefined) {
+        nextSeq = input.sinceSeq;
+      } else {
+        nextSeq = (selectLatestSeqStmt.get() as { latest_seq: number }).latest_seq;
+      }
 
       return {
         events,
