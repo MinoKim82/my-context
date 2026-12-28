@@ -49,6 +49,14 @@ function buildCallbackUri(publicBaseUrl: string): string {
   return `${publicBaseUrl}/api/auth/google/callback`;
 }
 
+function prefersJsonOnly(acceptHeader: string | undefined): boolean {
+  if (!acceptHeader) {
+    return false;
+  }
+  const lower = acceptHeader.toLowerCase();
+  return lower.includes('application/json') && !lower.includes('text/html');
+}
+
 function requireGoogleCredentials(config: AppConfig): { clientId: string; clientSecret: string } {
   if (!config.GOOGLE_CLIENT_ID || !config.GOOGLE_CLIENT_SECRET) {
     throw new AppError('VALIDATION_ERROR', 'Google OAuth client credentials are not configured');
@@ -86,30 +94,59 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRoutesDeps): 
   });
 
   app.get('/api/auth/google/callback', async (request, reply) => {
+    const jsonOnly = prefersJsonOnly(
+      typeof request.headers.accept === 'string' ? request.headers.accept : undefined,
+    );
     const query = parseWithSchema(callbackQuerySchema, request.query, 'query');
+
     if (query.error) {
+      if (query.state) {
+        oauthStateStore.consume(query.state);
+      }
+      if (!jsonOnly) {
+        return reply.redirect('/login?error=oauth_failed');
+      }
       throw new AppError('UNAUTHORIZED', `Google OAuth authorization failed: ${query.error}`);
     }
+
     if (!query.code || !query.state) {
+      if (!jsonOnly) {
+        return reply.redirect('/login?error=invalid_state');
+      }
       throw new AppError('VALIDATION_ERROR', 'Missing OAuth code or state parameter');
     }
 
     const stateEntry = oauthStateStore.consume(query.state);
     if (!stateEntry) {
+      if (!jsonOnly) {
+        return reply.redirect('/login?error=invalid_state');
+      }
       throw new AppError('UNAUTHORIZED', 'Invalid or expired OAuth state');
     }
 
     const { clientId, clientSecret } = requireGoogleCredentials(config);
-    const tokenResponse = await oauthClient.exchangeCodeForTokens({
-      clientId,
-      clientSecret,
-      redirectUri,
-      code: query.code,
-      codeVerifier: stateEntry.codeVerifier,
-    });
+    let tokenResponse: Awaited<ReturnType<GoogleOAuthClient['exchangeCodeForTokens']>>;
+    let userInfo: Awaited<ReturnType<GoogleOAuthClient['fetchUserInfo']>>;
+    try {
+      tokenResponse = await oauthClient.exchangeCodeForTokens({
+        clientId,
+        clientSecret,
+        redirectUri,
+        code: query.code,
+        codeVerifier: stateEntry.codeVerifier,
+      });
+      userInfo = await oauthClient.fetchUserInfo(tokenResponse.accessToken);
+    } catch (err) {
+      if (!jsonOnly) {
+        return reply.redirect('/login?error=oauth_failed');
+      }
+      throw err;
+    }
 
-    const userInfo = await oauthClient.fetchUserInfo(tokenResponse.accessToken);
     if (!isAllowedEmail(userInfo.email, config.ALLOWED_EMAILS)) {
+      if (!jsonOnly) {
+        return reply.redirect('/login?error=forbidden');
+      }
       throw new AppError('FORBIDDEN', 'Google account is not in the allowed email list');
     }
 
