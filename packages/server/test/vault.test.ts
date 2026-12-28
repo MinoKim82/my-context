@@ -1,10 +1,11 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AppError } from '@my-context/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { type DatabaseHandle, openDatabase } from '../src/modules/storage/db.js';
 import {
+  AssetCache,
   DRIVE_SHORTCUT_MIME,
   type FakeDriveGateway,
   PerNoteMutex,
@@ -110,6 +111,57 @@ describe('vault utilities', () => {
     expect([r1, r2]).toEqual([1, 2]);
     expect(order).toEqual(['start-1', 'end-1', 'start-2', 'end-2']);
     expect(mutex.activeCount).toBe(0);
+  });
+
+  it('releases per-note mutex lock when a task throws and allows subsequent tasks', async () => {
+    const mutex = new PerNoteMutex();
+
+    const failing = mutex.runExclusive('note-err', async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      throw new Error('boom');
+    });
+
+    const succeeding = mutex.runExclusive('note-err', async () => 'recovered');
+
+    await expect(failing).rejects.toThrow('boom');
+    await expect(succeeding).resolves.toBe('recovered');
+    expect(mutex.activeCount).toBe(0);
+  });
+
+  it('deduplicates in-flight downloads and evicts oldest files over maxBytes in AssetCache', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'my-context-asset-cache-'));
+    try {
+      const cache = new AssetCache({ cacheDir: tmpDir, maxBytes: 10 });
+      let fetchCalls = 0;
+
+      const fetcher = async () => {
+        fetchCalls += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        return new Uint8Array([1, 2, 3, 4, 5, 6]); // 6 bytes
+      };
+
+      const [resA, resB] = await Promise.all([
+        cache.getOrFetch({ fileId: 'file-1', md5Checksum: 'md5-a', fetcher }),
+        cache.getOrFetch({ fileId: 'file-1', md5Checksum: 'md5-a', fetcher }),
+      ]);
+
+      expect(fetchCalls).toBe(1);
+      expect(resA.filePath).toBe(resB.filePath);
+      expect(existsSync(resA.filePath)).toBe(true);
+
+      // Wait briefly so mtimeMs differs, then write another 6-byte file (total 12 > maxBytes 10)
+      await new Promise((r) => setTimeout(r, 15));
+      const resC = await cache.getOrFetch({
+        fileId: 'file-2',
+        md5Checksum: 'md5-b',
+        fetcher: async () => new Uint8Array([7, 8, 9, 10, 11, 12]),
+      });
+
+      expect(existsSync(resC.filePath)).toBe(true);
+      expect(existsSync(resA.filePath)).toBe(false);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('enforces Shared Drive rejection and Shortcut filtering in HttpDriveGateway', async () => {
@@ -640,5 +692,84 @@ describe('vault service', () => {
     expect(classifyAssetMime('image/gif', 'anim.gif').inlineAllowed).toBe(true);
     expect(classifyAssetMime('text/html', 'page.html').inlineAllowed).toBe(false);
     expect(classifyAssetMime('image/png', 'tricky.svg').inlineAllowed).toBe(false);
+
+    // Google Workspace native file cannot be fetched as binary asset
+    drive.seedFile({
+      id: 'gdoc-1',
+      name: 'NativeDoc',
+      parentId: rootId,
+      mimeType: 'application/vnd.google-apps.document',
+      contentMd: '',
+      recordChange: true,
+    });
+    await service.triggerSync();
+    await expectAsyncAppErrorCode(
+      () => service.getAsset({ driveFileId: 'gdoc-1' }),
+      'VALIDATION_ERROR',
+    );
+  });
+
+  it('serializes concurrent createNote and triggerSync calls and rejects non-note rename on updateNote', async () => {
+    drive.seedFile({
+      id: 'note-dot',
+      name: 'v1.2.md',
+      parentId: drive.seedFolder({ id: 'fld-docs', name: 'docs', parentId: rootId }).id,
+      contentMd: '# Version 1.2',
+    });
+    drive.seedFile({
+      id: 'note-ref',
+      name: 'index.md',
+      parentId: rootId,
+      contentMd: 'See [[docs/v1.2]] for details.',
+    });
+
+    // 1. Concurrent triggerSync calls serialize cleanly (first full, second incremental)
+    const [sync1, sync2] = await Promise.all([service.triggerSync(), service.triggerSync()]);
+    expect(sync1.mode).toBe('full');
+    expect(sync2.mode).toBe('incremental');
+
+    // Dotted filename wikilink resolves properly
+    const indexNote = service.readNote({ driveFileId: 'note-ref' });
+    expect(indexNote.resolvedLinks[0]).toMatchObject({
+      status: 'resolved',
+      driveFileId: 'note-dot',
+      path: 'docs/v1.2.md',
+    });
+
+    // 2. Concurrent createNote on the same path: first succeeds, second gets CONFLICT
+    const [create1, create2] = await Promise.allSettled([
+      service.createNote({
+        path: 'race/same.md',
+        contentMd: '# First',
+        actorId: 'agent-1',
+      }),
+      service.createNote({
+        path: 'race/same.md',
+        contentMd: '# Second',
+        actorId: 'agent-2',
+      }),
+    ]);
+    const fulfilledCreates = [create1, create2].filter((r) => r.status === 'fulfilled');
+    const rejectedCreates = [create1, create2].filter((r) => r.status === 'rejected');
+    expect(fulfilledCreates).toHaveLength(1);
+    expect(rejectedCreates).toHaveLength(1);
+    if (rejectedCreates[0]?.status === 'rejected') {
+      expect(rejectedCreates[0].reason).toBeInstanceOf(AppError);
+      expect((rejectedCreates[0].reason as AppError).code).toBe('CONFLICT');
+    }
+
+    // 3. External rename to .txt (non-note) -> updateNote rejects with VALIDATION_ERROR
+    const beforeRename = service.readNote({ driveFileId: 'note-dot' });
+    drive.externalUpdateFile('note-dot', { name: 'v1.2.txt', mimeType: 'text/plain' });
+    await expectAsyncAppErrorCode(
+      () =>
+        service.updateNote({
+          driveFileId: 'note-dot',
+          contentMd: '# Should fail',
+          expectedRevision: beforeRename.revision,
+          actorId: 'agent-1',
+        }),
+      'VALIDATION_ERROR',
+    );
   });
 });
