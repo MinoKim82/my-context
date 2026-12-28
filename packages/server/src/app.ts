@@ -4,33 +4,70 @@ import fastifyStatic from '@fastify/static';
 import { AppError, type HealthResponse, serializeError } from '@my-context/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { AppConfig } from './config.js';
+import { registerRestRoutes } from './http/index.js';
+import {
+  AgentTokenService,
+  type GoogleOAuthClient,
+  OAuthStateStore,
+  OAuthTokenStore,
+  SessionService,
+  createGoogleOAuthClient,
+} from './modules/auth/index.js';
+import { type CollabService, createCollabService } from './modules/collab/index.js';
 import {
   type McpAuthenticator,
   createDbTokenAuthenticator,
   registerMcpRoutes,
 } from './modules/mcp/index.js';
+import { type ProfileService, createProfileService } from './modules/profile/index.js';
 import type { DatabaseHandle } from './modules/storage/db.js';
+import {
+  type DriveGateway,
+  type VaultService,
+  createHttpDriveGateway,
+  createVaultService,
+} from './modules/vault/index.js';
 
 export interface BuildAppOptions {
   db: DatabaseHandle;
   config: AppConfig;
   staticDir?: string;
   mcpAuthenticate?: McpAuthenticator;
+  driveGateway?: DriveGateway;
+  googleOAuthClient?: GoogleOAuthClient;
+  cacheDir?: string;
+  oauthStateStore?: OAuthStateStore;
+  oauthTokenStore?: OAuthTokenStore;
+  sessions?: SessionService;
+  agentTokens?: AgentTokenService;
+  profileService?: ProfileService;
+  vaultService?: VaultService;
+  collabService?: CollabService;
 }
 
-export function buildApp({
-  db,
-  config,
-  staticDir,
-  mcpAuthenticate,
-}: BuildAppOptions): FastifyInstance {
+export function buildApp(options: BuildAppOptions): FastifyInstance {
+  const { db, config, staticDir, mcpAuthenticate } = options;
+
   const app = Fastify({
     trustProxy: '127.0.0.1',
     logger: config.NODE_ENV !== 'test',
   });
 
   app.setErrorHandler((err, _request, reply) => {
-    const serialized = serializeError(err);
+    const statusCode =
+      typeof err === 'object' &&
+      err !== null &&
+      'statusCode' in err &&
+      typeof (err as { statusCode?: unknown }).statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : undefined;
+    const errMessage = err instanceof Error && err.message ? err.message : 'Bad Request';
+    const normalizedError =
+      !(err instanceof AppError) && statusCode === 400
+        ? new AppError('VALIDATION_ERROR', errMessage)
+        : err;
+
+    const serialized = serializeError(normalizedError);
     if (serialized.statusCode >= 500) {
       app.log.error(err);
     }
@@ -55,6 +92,54 @@ export function buildApp({
       };
       return reply.status(503).send(body);
     }
+  });
+
+  const oauthClient = options.googleOAuthClient ?? createGoogleOAuthClient();
+  const oauthStateStore = options.oauthStateStore ?? new OAuthStateStore();
+  const oauthTokenStore =
+    options.oauthTokenStore ?? new OAuthTokenStore(db, config.TOKEN_ENCRYPTION_KEY);
+  const sessions = options.sessions ?? new SessionService(db);
+  const agentTokens = options.agentTokens ?? new AgentTokenService(db);
+  const profileService = options.profileService ?? createProfileService(db);
+  const collabService = options.collabService ?? createCollabService(db);
+
+  const driveGateway =
+    options.driveGateway ??
+    createHttpDriveGateway({
+      getAccessToken: async () => {
+        if (!config.GOOGLE_CLIENT_ID || !config.GOOGLE_CLIENT_SECRET) {
+          throw new AppError(
+            'DRIVE_UNAVAILABLE',
+            'Google OAuth client credentials are not configured',
+          );
+        }
+        return oauthTokenStore.getValidAccessToken(oauthClient, {
+          clientId: config.GOOGLE_CLIENT_ID,
+          clientSecret: config.GOOGLE_CLIENT_SECRET,
+        });
+      },
+    });
+
+  const cacheDir = options.cacheDir ?? join(config.DATA_DIR, 'cache');
+  const vaultService =
+    options.vaultService ??
+    createVaultService({
+      db,
+      drive: driveGateway,
+      cacheDir,
+      rootFolderId: config.DRIVE_ROOT_FOLDER_ID,
+    });
+
+  registerRestRoutes(app, {
+    config,
+    oauthClient,
+    oauthStateStore,
+    oauthTokenStore,
+    sessions,
+    agentTokens,
+    profile: profileService,
+    vault: vaultService,
+    collab: collabService,
   });
 
   registerMcpRoutes(app, {
