@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import type { AgentScope, ErrorResponseBody } from '@my-context/shared';
 import Fastify, { type FastifyInstance, type InjectOptions } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -365,11 +366,23 @@ describe('MCP full resources, tools, scopes, and concurrency', () => {
     expect(collabSummary.openThreads).toHaveLength(1);
     expect(collabSummary.latestSeq).toBeGreaterThan(0);
 
-    // Verify context:read scope is enforced on resources
+    // Verify context:read scope is enforced on resources with structured McpError data
     const writerOnly = await connectAgent(harness, 'writer-only-client', 'token-no-read');
-    await expect(writerOnly.readResource({ uri: 'context://profile' })).rejects.toThrow(
-      /Missing required scope: context:read/,
-    );
+    let resourceScopeErr: unknown;
+    try {
+      await writerOnly.readResource({ uri: 'context://profile' });
+    } catch (err) {
+      resourceScopeErr = err;
+    }
+    expect(resourceScopeErr).toBeInstanceOf(McpError);
+    const mcpScopeErr = resourceScopeErr as McpError;
+    expect(mcpScopeErr.code).toBe(ErrorCode.InvalidParams);
+    expect(mcpScopeErr.data).toMatchObject({
+      error: {
+        code: 'FORBIDDEN',
+        details: { requiredScope: 'context:read' },
+      },
+    });
   });
 
   it('enforces scope isolation across context:read, vault:write, and collab:write tokens', async () => {
@@ -408,6 +421,13 @@ describe('MCP full resources, tools, scopes, and concurrency', () => {
       name: 'Vault Writer Only',
       rawToken: 'token-vault-only',
       scopes: ['vault:write'],
+    });
+    insertAgentToken(harness.db, {
+      id: 'tok-collab-only',
+      agentId: 'agent-collab-only',
+      name: 'Collab Writer Only',
+      rawToken: 'token-collab-only',
+      scopes: ['collab:write'],
     });
 
     const readOnlyClient = await connectAgent(harness, 'readonly-client', 'token-read-only');
@@ -542,6 +562,32 @@ describe('MCP full resources, tools, scopes, and concurrency', () => {
       error: {
         code: 'FORBIDDEN',
         details: { requiredScope: 'context:read' },
+      },
+    });
+
+    const vaultOnlyCollabWrite = await vaultOnlyClient.callTool({
+      name: 'create_task',
+      arguments: { project: 'my-context', title: 'Cross-scope forbidden task' },
+    });
+    expect(vaultOnlyCollabWrite.isError).toBe(true);
+    expect(parseToolJson<ErrorResponseBody>(vaultOnlyCollabWrite)).toMatchObject({
+      error: {
+        code: 'FORBIDDEN',
+        details: { requiredScope: 'collab:write' },
+      },
+    });
+
+    // collab:write-only token cannot call vault:write tools
+    const collabOnlyClient = await connectAgent(harness, 'collab-only-client', 'token-collab-only');
+    const collabOnlyVaultWrite = await collabOnlyClient.callTool({
+      name: 'create_note',
+      arguments: { path: 'CrossScope.md', content_md: 'Forbidden' },
+    });
+    expect(collabOnlyVaultWrite.isError).toBe(true);
+    expect(parseToolJson<ErrorResponseBody>(collabOnlyVaultWrite)).toMatchObject({
+      error: {
+        code: 'FORBIDDEN',
+        details: { requiredScope: 'vault:write' },
       },
     });
   });
@@ -703,7 +749,7 @@ describe('MCP full resources, tools, scopes, and concurrency', () => {
     expect(retriedTask.updatedBy).toBe(taskLoser.agent);
   });
 
-  it('preserves AMBIGUOUS_PATH candidates when reading duplicate-path notes', async () => {
+  it('preserves AMBIGUOUS_PATH candidates and validates malformed resource URIs', async () => {
     const harness = await setupHarness();
 
     harness.drive.seedFile({
@@ -741,6 +787,54 @@ describe('MCP full resources, tools, scopes, and concurrency', () => {
       | undefined;
     expect(candidates).toHaveLength(2);
     expect(candidates?.map((c) => c.driveFileId).sort()).toEqual(['dup-1', 'dup-2']);
+
+    // Resource URI AMBIGUOUS_PATH preserves structured candidates in McpError.data
+    let ambiguousResourceErr: unknown;
+    try {
+      await client.readResource({ uri: 'context://vault/note/Duplicate.md' });
+    } catch (err) {
+      ambiguousResourceErr = err;
+    }
+    expect(ambiguousResourceErr).toBeInstanceOf(McpError);
+    const mcpAmbiguousErr = ambiguousResourceErr as McpError;
+    expect(mcpAmbiguousErr.code).toBe(ErrorCode.InvalidParams);
+    const ambiguousData = mcpAmbiguousErr.data as ErrorResponseBody | undefined;
+    expect(ambiguousData?.error.code).toBe('AMBIGUOUS_PATH');
+    const resourceCandidates = ambiguousData?.error.details?.candidates as
+      | Array<{ driveFileId: string; path: string }>
+      | undefined;
+    expect(resourceCandidates).toHaveLength(2);
+    expect(resourceCandidates?.map((c) => c.driveFileId).sort()).toEqual(['dup-1', 'dup-2']);
+
+    // Malformed percent-encoding (%ZZ) returns structured VALIDATION_ERROR via McpError
+    let badEncodingErr: unknown;
+    try {
+      await client.readResource({ uri: 'context://vault/note/%ZZ.md' });
+    } catch (err) {
+      badEncodingErr = err;
+    }
+    expect(badEncodingErr).toBeInstanceOf(McpError);
+    const mcpEncodingErr = badEncodingErr as McpError;
+    expect(mcpEncodingErr.code).toBe(ErrorCode.InvalidParams);
+    expect(mcpEncodingErr.data).toMatchObject({
+      error: {
+        code: 'VALIDATION_ERROR',
+      },
+    });
+
+    // Decoded whitespace-only path (%20%20) also returns VALIDATION_ERROR
+    let blankPathErr: unknown;
+    try {
+      await client.readResource({ uri: 'context://vault/note/%20%20' });
+    } catch (err) {
+      blankPathErr = err;
+    }
+    expect(blankPathErr).toBeInstanceOf(McpError);
+    expect((blankPathErr as McpError).data).toMatchObject({
+      error: {
+        code: 'VALIDATION_ERROR',
+      },
+    });
   });
 
   it('tracks thread lifecycle, list_updates cursor continuity, and server-bound actorId', async () => {
@@ -851,6 +945,26 @@ describe('MCP full resources, tools, scopes, and concurrency', () => {
     expect(resolvedThread.status).toBe('resolved');
     expect(resolvedThread.updatedBy).toBe('codex-cli');
     expect(resolvedThread.revision).toBe(2);
+
+    // Stale expected_revision on resolve_thread returns CONFLICT with latestSnapshot
+    const staleResolveRes = await claude.callTool({
+      name: 'resolve_thread',
+      arguments: {
+        thread_id: threadBundle.thread.id,
+        expected_revision: threadBundle.thread.revision,
+        decision_summary: 'Stale attempt should conflict.',
+        status: 'archived',
+      },
+    });
+    expect(staleResolveRes.isError).toBe(true);
+    const staleResolveErr = parseToolJson<ErrorResponseBody>(staleResolveRes);
+    expect(staleResolveErr.error.code).toBe('CONFLICT');
+    const latestThreadSnapshot = staleResolveErr.error.details?.latestSnapshot as
+      | { revision?: number; status?: string; updatedBy?: string }
+      | undefined;
+    expect(latestThreadSnapshot?.revision).toBe(2);
+    expect(latestThreadSnapshot?.status).toBe('resolved');
+    expect(latestThreadSnapshot?.updatedBy).toBe('codex-cli');
 
     // Check cursor continuity with list_updates
     const firstBatch = parseToolJson<ListUpdatesResult>(
