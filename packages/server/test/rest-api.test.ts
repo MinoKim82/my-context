@@ -16,7 +16,7 @@ import {
 } from '../src/modules/auth/index.js';
 import { type DatabaseHandle, openDatabase } from '../src/modules/storage/db.js';
 import { createFakeDriveGateway, createVaultService } from '../src/modules/vault/index.js';
-import { runBackup } from '../src/scripts/backup.js';
+import { parseBackupCliArgs, runBackup } from '../src/scripts/backup.js';
 
 const TEST_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const PUBLIC_BASE_URL = 'http://localhost:3000';
@@ -246,6 +246,7 @@ describe('REST API integration', () => {
     const callbackRes = await app.inject({
       method: 'GET',
       url: `/api/auth/google/callback?code=code-1&state=${encodeURIComponent(state)}`,
+      headers: { accept: 'application/json' },
     });
     expect(callbackRes.statusCode).toBe(403);
     expect(callbackRes.headers['set-cookie']).toBeUndefined();
@@ -254,12 +255,67 @@ describe('REST API integration', () => {
     const tokenStore = new OAuthTokenStore(db, TEST_ENCRYPTION_KEY);
     expect(tokenStore.getStatus().connected).toBe(false);
 
-    // Reusing consumed state fails with 401
+    // Reusing consumed state fails with 401 for JSON clients
     const replayRes = await app.inject({
       method: 'GET',
       url: `/api/auth/google/callback?code=code-1&state=${encodeURIComponent(state)}`,
+      headers: { accept: 'application/json' },
     });
     expect(replayRes.statusCode).toBe(401);
+  });
+
+  it('redirects browser OAuth callback failures to /login?error=... and consumes state on error', async () => {
+    const { app } = setupTestApp({
+      oauthClient: createMockGoogleOAuthClient({ email: 'intruder@example.com' }),
+    });
+
+    // Browser disallowed email -> /login?error=forbidden
+    const start1 = await app.inject({
+      method: 'GET',
+      url: '/api/auth/google/start?mode=json',
+    });
+    const { state: state1 } = start1.json() as { state: string };
+
+    const forbiddenRedirect = await app.inject({
+      method: 'GET',
+      url: `/api/auth/google/callback?code=code-1&state=${encodeURIComponent(state1)}`,
+      headers: { accept: 'text/html,application/xhtml+xml' },
+    });
+    expect(forbiddenRedirect.statusCode).toBe(302);
+    expect(forbiddenRedirect.headers.location).toBe('/login?error=forbidden');
+
+    // Browser OAuth cancel/error -> /login?error=oauth_failed and consumes one-time state
+    const start2 = await app.inject({
+      method: 'GET',
+      url: '/api/auth/google/start?mode=json',
+    });
+    const { state: state2 } = start2.json() as { state: string };
+
+    const cancelRedirect = await app.inject({
+      method: 'GET',
+      url: `/api/auth/google/callback?error=access_denied&state=${encodeURIComponent(state2)}`,
+      headers: { accept: 'text/html' },
+    });
+    expect(cancelRedirect.statusCode).toBe(302);
+    expect(cancelRedirect.headers.location).toBe('/login?error=oauth_failed');
+
+    // Replaying state2 after error must fail with invalid_state
+    const replayAfterError = await app.inject({
+      method: 'GET',
+      url: `/api/auth/google/callback?code=code-2&state=${encodeURIComponent(state2)}`,
+      headers: { accept: 'text/html' },
+    });
+    expect(replayAfterError.statusCode).toBe(302);
+    expect(replayAfterError.headers.location).toBe('/login?error=invalid_state');
+
+    // Missing params for browser -> /login?error=invalid_state
+    const missingRedirect = await app.inject({
+      method: 'GET',
+      url: '/api/auth/google/callback',
+      headers: { accept: 'text/html' },
+    });
+    expect(missingRedirect.statusCode).toBe(302);
+    expect(missingRedirect.headers.location).toBe('/login?error=invalid_state');
   });
 
   it('enforces Origin and CSRF checks on state-changing routes', async () => {
@@ -461,7 +517,7 @@ describe('REST API integration', () => {
     const pngBytes = Buffer.from('0123456789ABCDEFGHIJ', 'utf8');
     const pngFile = drive.seedFile({
       id: 'img-1',
-      name: 'diagram.png',
+      name: "diagram's (v1)*final.png",
       parentId: root.id,
       mimeType: 'image/png',
       contentBytes: pngBytes,
@@ -570,6 +626,9 @@ describe('REST API integration', () => {
     expect(pngRes.headers['x-content-type-options']).toBe('nosniff');
     expect(pngRes.headers['accept-ranges']).toBe('bytes');
     expect(String(pngRes.headers['content-disposition'])).toContain('inline');
+    expect(String(pngRes.headers['content-disposition'])).toContain(
+      "filename*=UTF-8''diagram%27s%20%28v1%29%2Afinal.png",
+    );
     expect(pngRes.rawPayload.equals(pngBytes)).toBe(true);
     const etag = String(pngRes.headers.etag);
     expect(etag.length).toBeGreaterThan(0);
@@ -600,6 +659,23 @@ describe('REST API integration', () => {
     });
     expect(badRangeRes.statusCode).toBe(416);
     expect(badRangeRes.headers['content-range']).toBe(`bytes */${pngBytes.length}`);
+
+    // Multi-range and unsupported unit fall back to 200 OK full body
+    const multiRangeRes = await app.inject({
+      method: 'GET',
+      url: `/api/vault/assets/${pngFile.id}`,
+      headers: { cookie: auth.cookie, range: 'bytes=0-1, 3-4' },
+    });
+    expect(multiRangeRes.statusCode).toBe(200);
+    expect(multiRangeRes.rawPayload.equals(pngBytes)).toBe(true);
+
+    const unsupportedUnitRes = await app.inject({
+      method: 'GET',
+      url: `/api/vault/assets/${pngFile.id}`,
+      headers: { cookie: auth.cookie, range: 'items=0-5' },
+    });
+    expect(unsupportedUnitRes.statusCode).toBe(200);
+    expect(unsupportedUnitRes.rawPayload.equals(pngBytes)).toBe(true);
 
     // PDF asset -> inline + PDF CSP
     const pdfRes = await app.inject({
@@ -896,6 +972,57 @@ describe('REST API integration', () => {
     const backupResult = await runBackup({ dbPath, destPath: backupPath });
     expect(backupResult.destPath).toBe(backupPath);
     expect(existsSync(backupPath)).toBe(true);
+
+    // Reject missing source DB and self-overwrite
+    await expect(
+      runBackup({ dbPath: join(tempDir, 'missing.db'), destPath: backupPath }),
+    ).rejects.toThrow('Source SQLite database does not exist');
+    await expect(runBackup({ dbPath, destPath: dbPath })).rejects.toThrow(
+      'Backup destination path must differ',
+    );
+    expect(() => parseBackupCliArgs(['--db'])).toThrow('Missing value for --db');
+    expect(() => parseBackupCliArgs(['--unknown'])).toThrow('Unsupported option');
+
+    // Scheduler busy deduplication and error recovery
+    let resolveDelayedSync: (() => void) | undefined;
+    let shouldFail = false;
+    const controllableVault = {
+      ...vault,
+      async triggerSync() {
+        if (shouldFail) {
+          throw new Error('transient drive error');
+        }
+        await new Promise<void>((resolve) => {
+          resolveDelayedSync = resolve;
+        });
+        return {
+          mode: 'incremental' as const,
+          syncedCount: 0,
+          trashedCount: 0,
+          startPageToken: 'tok',
+          syncedAt: new Date().toISOString(),
+        };
+      },
+    };
+    const busyScheduler = new DriveSyncScheduler({
+      vault: controllableVault,
+      oauthTokenStore,
+      intervalMs: 60_000,
+    });
+
+    const firstRun = busyScheduler.runOnce();
+    const secondRun = busyScheduler.runOnce();
+    expect(await secondRun).toBe('busy');
+    resolveDelayedSync?.();
+    expect(await firstRun).toBe('synced');
+
+    shouldFail = true;
+    expect(await busyScheduler.runOnce()).toBe('error');
+
+    shouldFail = false;
+    const recoveryRun = busyScheduler.runOnce();
+    resolveDelayedSync?.();
+    expect(await recoveryRun).toBe('synced');
 
     const restoredDb: DatabaseHandle = openDatabase(backupPath);
     try {
