@@ -162,6 +162,11 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 
   registerMcpRoutes(app, {
     authenticate: mcpAuthenticate ?? createDbTokenAuthenticator(db),
+    services: {
+      profile: profileService,
+      vault: vaultService,
+      collab: collabService,
+    },
   });
 
   const resolvedStaticDir = staticDir ? resolve(staticDir) : undefined;
