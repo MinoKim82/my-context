@@ -21,15 +21,16 @@
 
 ### M3. Google OAuth 및 Obsidian 노트 동기화 (초안)
 
-- [ ] Google Drive OAuth 연동 및 인증 흐름 구현
+- [x] Google Drive OAuth 연동 및 인증 흐름 핵심 서비스 구현 (`auth` 모듈: OAuth/토큰/세션/에이전트 토큰)
 - [ ] Google Drive에 공유된 Obsidian 노트 전체 동기화 및 색인 구현
-- [ ] 사용자 기본 프로필 및 노트 검색 기능 구현
+- [x] 사용자 기본 프로필 및 핀 노트 관리 서비스 구현 (`profile` 모듈)
+- [ ] Obsidian 노트 검색 기능 구현
 
 ### M4. MCP 서버 및 다중 에이전트 협업 프로토콜 (초안)
 
 - [ ] MCP TypeScript SDK 기반 서버 구축 및 프로필/노트 제공 도구 구현
-- [ ] 여러 에이전트가 공유 task와 progress를 함께 갱신하는 프로토콜 구현
-- [ ] 에이전트 간 토론을 기록하고 조회하는 협업 공간 기능 구현
+- [x] 여러 에이전트가 공유 task와 progress를 함께 갱신하는 프로토콜 서비스 구현 (`collab` 모듈)
+- [x] 에이전트 간 토론을 기록하고 조회하는 협업 공간 서비스 구현 (`collab` 모듈)
 
 ### M5. 웹 대시보드 구현 (초안)
 
@@ -39,10 +40,11 @@
 
 ## 현재 상태
 
-M1(관리 문서 체계 도입) 완료에 이어 M2의 핵심 아키텍처 결정(ADR 0002-0006), 도메인 용어집(`docs/GLOSSARY.md`), pnpm workspace 모노레포 뼈대 구성, 그리고 MCP Stateless Streamable HTTP 스모크 프로토타입 검증을 마쳤다. `@my-context/server`에 Stateless MCP Streamable HTTP `/mcp` 라우트, SQLite 기반 SHA-256 Bearer 토큰 인증, `whoami` 스모크 도구와 공식 MCP 클라이언트 통합 테스트를 추가해 전체 테스트 25개 통과를 확인했다. 다음으로 M2의 마지막 항목인 SQLite 상세 스키마(DDL) 및 사용자 프로필/노트 동기화/협업 API 명세 작성을 진행할 예정이다.
+Wave 1 핵심 서비스 3개 모듈(`auth`, `profile`, `collab`)의 구현, 코드 리뷰 보완, 순차 rebase 및 통합 검증을 완료했다. `auth` 모듈은 Google OAuth/refresh 제어, 암호화 토큰 저장, 대시보드 세션과 에이전트 Bearer 토큰 관리를 제공하고, `profile` 모듈은 사용자 프로필 섹션과 핀 노트 관리 및 이벤트 기록을 제공하며, `collab` 모듈은 공유 task, progress 로그, 토론 스레드/댓글 및 커서 기반 변경 조회를 제공한다. 통합 검증(`pnpm lint`, `pnpm typecheck`, `pnpm test` 7개 파일 59개 통과, `pnpm build`)을 통과했으며, 다음으로 Google Drive 동기화/색인 모듈과 HTTP/MCP 라우트 연동을 진행할 예정이다.
 
 ## 최근 변경
 
+- 2026-12-28 Wave 1 핵심 서비스 모듈(auth, profile, collab) 구현, 리뷰 보완 및 통합 검증 완료 (테스트 7개 파일 59개 통과)
 - 2026-12-28 Stateless MCP Streamable HTTP /mcp 라우트, DB Bearer 토큰 인증, whoami 스모크 도구 구현 및 통합 테스트 검증 완료 (전체 테스트 25개 통과)
 - 2026-12-28 pnpm workspace 모노레포 뼈대(@my-context/shared, server, web), SQLite 초기 저장소/암호화, Fastify /healthz, Dockerfile/CI 구성 및 테스트 17개 통과
 - 2026-12-28 아키텍처 결정 ADR 0002-0006 확정, 도메인 용어집(docs/GLOSSARY.md) 작성 및 AGENTS.md/MEMORY.md 반영
