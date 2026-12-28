@@ -95,26 +95,39 @@ interface ExistingPinRow {
   sort_order: number;
 }
 
+interface UnpinTargetRow {
+  drive_file_id: string;
+  path: string | null;
+}
+
+interface PinWithStatusRow {
+  drive_file_id: string;
+  sort_order: number;
+  is_active: number;
+}
+
 function assertValidSlug(slug: string): asserts slug is ProfileSectionSlug {
   if (!VALID_SLUG_SET.has(slug)) {
     throw new AppError('VALIDATION_ERROR', `Invalid profile section slug: ${slug}`);
   }
 }
 
-function assertNonEmptyActorId(actorId: string): void {
-  if (actorId.trim().length === 0) {
+function normalizeActorId(actorId: string): string {
+  const trimmed = actorId.trim();
+  if (trimmed.length === 0) {
     throw new AppError('VALIDATION_ERROR', 'actorId must not be empty');
   }
+  return trimmed;
 }
 
 function nextMonotonicIsoTimestamp(previous: string | null): string {
-  const now = new Date().toISOString();
-  if (previous === null || now > previous) {
-    return now;
+  const nowMs = Date.now();
+  if (previous === null) {
+    return new Date(nowMs).toISOString();
   }
   const previousMs = Date.parse(previous);
-  if (Number.isNaN(previousMs)) {
-    return now;
+  if (Number.isNaN(previousMs) || nowMs > previousMs) {
+    return new Date(nowMs).toISOString();
   }
   return new Date(previousMs + 1).toISOString();
 }
@@ -180,10 +193,24 @@ export function createProfileService(db: DatabaseHandle): ProfileService {
     WHERE drive_file_id = ?
   `);
 
-  const selectAllPinIdsStmt = db.raw.prepare(`
-    SELECT drive_file_id, sort_order
-    FROM pinned_notes
-    ORDER BY sort_order ASC, created_at ASC, drive_file_id ASC
+  const selectAllPinsWithStatusStmt = db.raw.prepare(`
+    SELECT
+      p.drive_file_id,
+      p.sort_order,
+      CASE
+        WHEN v.file_kind = 'note' AND v.trashed = 0 THEN 1
+        ELSE 0
+      END AS is_active
+    FROM pinned_notes p
+    INNER JOIN vault_files v ON v.drive_file_id = p.drive_file_id
+    ORDER BY p.sort_order ASC, p.created_at ASC, p.drive_file_id ASC
+  `);
+
+  const selectUnpinTargetStmt = db.raw.prepare(`
+    SELECT p.drive_file_id, v.path
+    FROM pinned_notes p
+    LEFT JOIN vault_files v ON v.drive_file_id = p.drive_file_id
+    WHERE p.drive_file_id = ?
   `);
 
   const selectMaxSortOrderStmt = db.raw.prepare(`
@@ -247,7 +274,7 @@ export function createProfileService(db: DatabaseHandle): ProfileService {
 
     upsertSection(input: UpsertProfileSectionInput): ProfileSection {
       assertValidSlug(input.slug);
-      assertNonEmptyActorId(input.actorId);
+      const actorId = normalizeActorId(input.actorId);
 
       if (input.title !== undefined && input.title.trim().length === 0) {
         throw new AppError('VALIDATION_ERROR', 'Profile section title must not be empty');
@@ -293,7 +320,7 @@ export function createProfileService(db: DatabaseHandle): ProfileService {
           entityType: 'profile',
           entityId: input.slug,
           action: 'section_updated',
-          actorId: input.actorId,
+          actorId,
           summary: `Updated profile section '${input.slug}'`,
         });
 
@@ -307,7 +334,7 @@ export function createProfileService(db: DatabaseHandle): ProfileService {
     },
 
     pinNote(input: PinNoteInput): PinnedNoteItem {
-      assertNonEmptyActorId(input.actorId);
+      const actorId = normalizeActorId(input.actorId);
 
       return db.transaction(() => {
         const note = selectActiveNoteStmt.get(input.driveFileId) as ActiveNoteRow | undefined;
@@ -335,10 +362,10 @@ export function createProfileService(db: DatabaseHandle): ProfileService {
         insertPinStmt.run(input.driveFileId, nextSortOrder, createdAt);
 
         db.appendActivityEvent({
-          entityType: 'profile',
+          entityType: 'pinned_note',
           entityId: input.driveFileId,
           action: 'note_pinned',
-          actorId: input.actorId,
+          actorId,
           summary: `Pinned note '${note.path}'`,
         });
 
@@ -353,26 +380,29 @@ export function createProfileService(db: DatabaseHandle): ProfileService {
     },
 
     unpinNote(input: UnpinNoteInput): void {
-      assertNonEmptyActorId(input.actorId);
+      const actorId = normalizeActorId(input.actorId);
 
       db.transaction(() => {
-        const result = deletePinStmt.run(input.driveFileId);
-        if (result.changes === 0) {
+        const target = selectUnpinTargetStmt.get(input.driveFileId) as UnpinTargetRow | undefined;
+        if (!target) {
           throw new AppError('NOT_FOUND', `Pinned note '${input.driveFileId}' not found`);
         }
 
+        deletePinStmt.run(input.driveFileId);
+
+        const label = target.path ?? input.driveFileId;
         db.appendActivityEvent({
-          entityType: 'profile',
+          entityType: 'pinned_note',
           entityId: input.driveFileId,
           action: 'note_unpinned',
-          actorId: input.actorId,
-          summary: `Unpinned note '${input.driveFileId}'`,
+          actorId,
+          summary: `Unpinned note '${label}'`,
         });
       });
     },
 
     reorderPins(input: ReorderPinsInput): PinnedNoteItem[] {
-      assertNonEmptyActorId(input.actorId);
+      const actorId = normalizeActorId(input.actorId);
 
       const seen = new Set<string>();
       for (const id of input.driveFileIds) {
@@ -383,14 +413,23 @@ export function createProfileService(db: DatabaseHandle): ProfileService {
       }
 
       return db.transaction(() => {
-        const existingRows = selectAllPinIdsStmt.all() as ExistingPinRow[];
-        const existingSet = new Set(existingRows.map((row) => row.drive_file_id));
+        const allPinRows = selectAllPinsWithStatusStmt.all() as PinWithStatusRow[];
+        const activeRows: PinWithStatusRow[] = [];
+        const inactiveRows: PinWithStatusRow[] = [];
+        for (const row of allPinRows) {
+          if (row.is_active === 1) {
+            activeRows.push(row);
+          } else {
+            inactiveRows.push(row);
+          }
+        }
 
-        const unknownIds = input.driveFileIds.filter((id) => !existingSet.has(id));
+        const activeSet = new Set(activeRows.map((row) => row.drive_file_id));
+        const unknownIds = input.driveFileIds.filter((id) => !activeSet.has(id));
         if (unknownIds.length > 0) {
           throw new AppError(
             'VALIDATION_ERROR',
-            `Unregistered pinned note ID(s): ${unknownIds.join(', ')}`,
+            `Unregistered or inactive pinned note ID(s): ${unknownIds.join(', ')}`,
             {
               details: { unknownIds },
             },
@@ -402,18 +441,22 @@ export function createProfileService(db: DatabaseHandle): ProfileService {
           updatePinOrderStmt.run(order, id);
           order += 1;
         }
-        for (const row of existingRows) {
+        for (const row of activeRows) {
           if (!seen.has(row.drive_file_id)) {
             updatePinOrderStmt.run(order, row.drive_file_id);
             order += 1;
           }
         }
+        for (const row of inactiveRows) {
+          updatePinOrderStmt.run(order, row.drive_file_id);
+          order += 1;
+        }
 
         db.appendActivityEvent({
-          entityType: 'profile',
+          entityType: 'pinned_note',
           entityId: 'pinned_notes',
           action: 'pins_reordered',
-          actorId: input.actorId,
+          actorId,
           summary: `Reordered ${input.driveFileIds.length} pinned note(s)`,
         });
 
