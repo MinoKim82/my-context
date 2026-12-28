@@ -276,6 +276,7 @@ export function createVaultService(options: CreateVaultServiceOptions): VaultSer
     maxBytes: options.maxAssetCacheBytes,
   });
   const noteMutex = new PerNoteMutex();
+  const syncMutex = new PerNoteMutex();
 
   const getSyncStateStmt = db.raw.prepare('SELECT value FROM sync_state WHERE key = ?');
   const setSyncStateStmt = db.raw.prepare(`
@@ -310,7 +311,7 @@ export function createVaultService(options: CreateVaultServiceOptions): VaultSer
     'SELECT * FROM vault_files WHERE trashed = 0 ORDER BY is_folder DESC, path ASC, drive_file_id ASC',
   );
   const listActiveIdsStmt = db.raw.prepare(
-    'SELECT drive_file_id FROM vault_files WHERE trashed = 0',
+    'SELECT drive_file_id, synced_at FROM vault_files WHERE trashed = 0',
   );
   const markTrashedStmt = db.raw.prepare(
     'UPDATE vault_files SET trashed = 1, synced_at = ? WHERE drive_file_id = ? AND trashed = 0',
@@ -662,8 +663,9 @@ export function createVaultService(options: CreateVaultServiceOptions): VaultSer
 
     return links.map((link) => {
       const normalizedTarget = link.target.normalize('NFC').replace(/\\/g, '/').replace(/^\/+/, '');
-      const hasExtension = /\.[A-Za-z0-9]{1,10}$/.test(normalizedTarget);
-      const targetWithMd = hasExtension ? normalizedTarget : `${normalizedTarget}.md`;
+      const targetWithMd = normalizedTarget.toLowerCase().endsWith('.md')
+        ? normalizedTarget
+        : `${normalizedTarget}.md`;
 
       // 1. Exact path match
       let matches = nonFolders.filter(
@@ -805,45 +807,51 @@ export function createVaultService(options: CreateVaultServiceOptions): VaultSer
     for (const segment of folderSegments) {
       const nfcSegment = segment.normalize('NFC');
       currentPath = currentPath ? `${currentPath}/${nfcSegment}` : nfcSegment;
+      const parentForSegment = currentParentId;
+      const pathForSegment = currentPath;
 
-      const localFolder = getActiveFolderByParentAndNameStmt.get(currentParentId, nfcSegment) as
-        | VaultFileRow
-        | undefined;
-      if (localFolder) {
-        currentParentId = localFolder.drive_file_id;
-        continue;
-      }
+      currentParentId = await noteMutex.runExclusive(
+        `folder:${parentForSegment}:${nfcSegment}`,
+        async () => {
+          const localFolder = getActiveFolderByParentAndNameStmt.get(
+            parentForSegment,
+            nfcSegment,
+          ) as VaultFileRow | undefined;
+          if (localFolder) {
+            return localFolder.drive_file_id;
+          }
 
-      const remoteChildren = await listAllChildren(currentParentId);
-      const existingRemote = remoteChildren.find(
-        (child) =>
-          child.mimeType === DRIVE_FOLDER_MIME && child.name.normalize('NFC') === nfcSegment,
+          const remoteChildren = await listAllChildren(parentForSegment);
+          const existingRemote = remoteChildren.find(
+            (child) =>
+              child.mimeType === DRIVE_FOLDER_MIME && child.name.normalize('NFC') === nfcSegment,
+          );
+
+          if (existingRemote) {
+            upsertVaultRecord({
+              meta: existingRemote,
+              parentDriveId: parentForSegment,
+              path: pathForSegment,
+              contentMd: null,
+              syncedAt,
+            });
+            return existingRemote.id;
+          }
+
+          const createdFolder = await drive.createFolder({
+            name: nfcSegment,
+            parentId: parentForSegment,
+          });
+          upsertVaultRecord({
+            meta: createdFolder,
+            parentDriveId: parentForSegment,
+            path: pathForSegment,
+            contentMd: null,
+            syncedAt,
+          });
+          return createdFolder.id;
+        },
       );
-
-      if (existingRemote) {
-        upsertVaultRecord({
-          meta: existingRemote,
-          parentDriveId: currentParentId,
-          path: currentPath,
-          contentMd: null,
-          syncedAt,
-        });
-        currentParentId = existingRemote.id;
-        continue;
-      }
-
-      const createdFolder = await drive.createFolder({
-        name: nfcSegment,
-        parentId: currentParentId,
-      });
-      upsertVaultRecord({
-        meta: createdFolder,
-        parentDriveId: currentParentId,
-        path: currentPath,
-        contentMd: null,
-        syncedAt,
-      });
-      currentParentId = createdFolder.id;
     }
 
     return currentParentId;
@@ -903,146 +911,156 @@ export function createVaultService(options: CreateVaultServiceOptions): VaultSer
     },
 
     async triggerSync(syncOptions: TriggerSyncOptions = {}): Promise<VaultSyncResult> {
-      let forceFull = Boolean(syncOptions.full);
-      const previousRoot = getConfiguredRootFolderId();
+      return syncMutex.runExclusive('sync', async () => {
+        let forceFull = Boolean(syncOptions.full);
+        const previousRoot = getConfiguredRootFolderId();
 
-      if (syncOptions.rootFolderId && syncOptions.rootFolderId.trim() !== '') {
-        const nextRoot = syncOptions.rootFolderId.trim();
-        if (nextRoot !== previousRoot) {
-          this.setRootFolderId(nextRoot);
-          forceFull = true;
+        if (syncOptions.rootFolderId && syncOptions.rootFolderId.trim() !== '') {
+          const nextRoot = syncOptions.rootFolderId.trim();
+          if (nextRoot !== previousRoot) {
+            this.setRootFolderId(nextRoot);
+            forceFull = true;
+          }
         }
-      }
 
-      const rootFolderId = getConfiguredRootFolderId();
-      if (!rootFolderId) {
-        throw new AppError('VALIDATION_ERROR', 'Drive root folder ID is not configured');
-      }
-
-      const existingToken = getSyncState(SYNC_KEY_START_PAGE_TOKEN);
-      const syncedAt = new Date().toISOString();
-
-      if (forceFull || !existingToken) {
-        const rootMeta = await drive.getFileMeta(rootFolderId);
-        if (!rootMeta || rootMeta.trashed) {
-          throw new AppError('NOT_FOUND', `Drive root folder not found: ${rootFolderId}`);
+        const rootFolderId = getConfiguredRootFolderId();
+        if (!rootFolderId) {
+          throw new AppError('VALIDATION_ERROR', 'Drive root folder ID is not configured');
         }
-        assertNotSharedDrive(rootMeta);
 
-        const startPageToken = await drive.getStartPageToken();
-        const seenIds = new Set<string>();
-        const syncedCount = await crawlSubtree(rootFolderId, '', syncedAt, seenIds);
+        const existingToken = getSyncState(SYNC_KEY_START_PAGE_TOKEN);
+        const syncStartedAt = new Date().toISOString();
 
+        if (forceFull || !existingToken) {
+          const rootMeta = await drive.getFileMeta(rootFolderId);
+          if (!rootMeta || rootMeta.trashed) {
+            throw new AppError('NOT_FOUND', `Drive root folder not found: ${rootFolderId}`);
+          }
+          assertNotSharedDrive(rootMeta);
+          if (rootMeta.mimeType !== DRIVE_FOLDER_MIME) {
+            throw new AppError('VALIDATION_ERROR', 'Configured rootFolderId is not a folder', {
+              details: { rootFolderId, mimeType: rootMeta.mimeType },
+            });
+          }
+
+          const startPageToken = await drive.getStartPageToken();
+          const seenIds = new Set<string>();
+          const syncedCount = await crawlSubtree(rootFolderId, '', syncStartedAt, seenIds);
+
+          let trashedCount = 0;
+          db.transaction(() => {
+            const activeRows = listActiveIdsStmt.all() as Array<{
+              drive_file_id: string;
+              synced_at: string;
+            }>;
+            for (const row of activeRows) {
+              if (!seenIds.has(row.drive_file_id) && row.synced_at <= syncStartedAt) {
+                const info = markTrashedStmt.run(syncStartedAt, row.drive_file_id);
+                trashedCount += info.changes;
+              }
+            }
+            setSyncState(SYNC_KEY_START_PAGE_TOKEN, startPageToken, syncStartedAt);
+            setSyncState(SYNC_KEY_LAST_SYNC_AT, syncStartedAt, syncStartedAt);
+            setSyncState(SYNC_KEY_LAST_SYNC_MODE, 'full', syncStartedAt);
+          });
+
+          return {
+            mode: 'full',
+            syncedCount,
+            trashedCount,
+            startPageToken,
+            syncedAt: syncStartedAt,
+          };
+        }
+
+        // Incremental sync using Drive Changes API
+        let pageToken: string | null = existingToken;
+        let newStartPageToken = existingToken;
+        let syncedCount = 0;
         let trashedCount = 0;
-        db.transaction(() => {
-          const activeRows = listActiveIdsStmt.all() as Array<{ drive_file_id: string }>;
-          for (const row of activeRows) {
-            if (!seenIds.has(row.drive_file_id)) {
-              const info = markTrashedStmt.run(syncedAt, row.drive_file_id);
-              trashedCount += info.changes;
+
+        while (pageToken) {
+          const page = await drive.listChanges(pageToken);
+          for (const change of page.changes) {
+            if (change.file) {
+              assertNotSharedDrive(change.file);
+              if (change.file.mimeType === DRIVE_SHORTCUT_MIME) {
+                continue;
+              }
+            }
+
+            if (change.removed || !change.file || change.file.trashed) {
+              trashedCount += markSubtreeTrashed(change.fileId, syncStartedAt);
+              continue;
+            }
+
+            const file = change.file;
+            const resolved = await resolveRemotePathUnderRoot(file, rootFolderId, true);
+            if (!resolved.insideRoot) {
+              // File or folder moved out of root folder, or unrelated file outside root.
+              const localExisting = getFileByIdStmt.get(file.id) as VaultFileRow | undefined;
+              if (localExisting && localExisting.trashed === 0) {
+                trashedCount += markSubtreeTrashed(file.id, syncStartedAt);
+              }
+              continue;
+            }
+
+            const fileKind = classifyFileKind(file.mimeType, file.name.normalize('NFC'));
+            const existingLocal = getFileByIdStmt.get(file.id) as VaultFileRow | undefined;
+
+            if (fileKind === 'folder') {
+              const wasActive = Boolean(existingLocal && existingLocal.trashed === 0);
+              const pathChanged = wasActive && existingLocal?.path !== resolved.path;
+
+              upsertVaultRecord({
+                meta: file,
+                parentDriveId: resolved.parentDriveId,
+                path: resolved.path,
+                contentMd: null,
+                syncedAt: syncStartedAt,
+              });
+              syncedCount += 1;
+
+              if (!wasActive) {
+                // Folder moved in or newly added: backfill all descendants recursively.
+                syncedCount += await crawlSubtree(file.id, resolved.path, syncStartedAt);
+              } else if (pathChanged) {
+                // Folder renamed or moved within root: recalculate all active descendant paths.
+                recalculateDescendantPaths(file.id, resolved.path, syncStartedAt);
+              }
+            } else {
+              const contentMd = fileKind === 'note' ? await fetchNoteContentIfNeeded(file) : null;
+              upsertVaultRecord({
+                meta: file,
+                parentDriveId: resolved.parentDriveId,
+                path: resolved.path,
+                contentMd,
+                syncedAt: syncStartedAt,
+              });
+              syncedCount += 1;
             }
           }
-          setSyncState(SYNC_KEY_START_PAGE_TOKEN, startPageToken, syncedAt);
-          setSyncState(SYNC_KEY_LAST_SYNC_AT, syncedAt, syncedAt);
-          setSyncState(SYNC_KEY_LAST_SYNC_MODE, 'full', syncedAt);
+
+          if (page.newStartPageToken) {
+            newStartPageToken = page.newStartPageToken;
+          }
+          pageToken = page.nextPageToken;
+        }
+
+        db.transaction(() => {
+          setSyncState(SYNC_KEY_START_PAGE_TOKEN, newStartPageToken, syncStartedAt);
+          setSyncState(SYNC_KEY_LAST_SYNC_AT, syncStartedAt, syncStartedAt);
+          setSyncState(SYNC_KEY_LAST_SYNC_MODE, 'incremental', syncStartedAt);
         });
 
         return {
-          mode: 'full',
+          mode: 'incremental',
           syncedCount,
           trashedCount,
-          startPageToken,
-          syncedAt,
+          startPageToken: newStartPageToken,
+          syncedAt: syncStartedAt,
         };
-      }
-
-      // Incremental sync using Drive Changes API
-      let pageToken: string | null = existingToken;
-      let newStartPageToken = existingToken;
-      let syncedCount = 0;
-      let trashedCount = 0;
-
-      while (pageToken) {
-        const page = await drive.listChanges(pageToken);
-        for (const change of page.changes) {
-          if (change.file) {
-            assertNotSharedDrive(change.file);
-            if (change.file.mimeType === DRIVE_SHORTCUT_MIME) {
-              continue;
-            }
-          }
-
-          if (change.removed || !change.file || change.file.trashed) {
-            trashedCount += markSubtreeTrashed(change.fileId, syncedAt);
-            continue;
-          }
-
-          const file = change.file;
-          const resolved = await resolveRemotePathUnderRoot(file, rootFolderId, true);
-          if (!resolved.insideRoot) {
-            // File or folder moved out of root folder, or unrelated file outside root.
-            const localExisting = getFileByIdStmt.get(file.id) as VaultFileRow | undefined;
-            if (localExisting && localExisting.trashed === 0) {
-              trashedCount += markSubtreeTrashed(file.id, syncedAt);
-            }
-            continue;
-          }
-
-          const fileKind = classifyFileKind(file.mimeType, file.name.normalize('NFC'));
-          const existingLocal = getFileByIdStmt.get(file.id) as VaultFileRow | undefined;
-
-          if (fileKind === 'folder') {
-            const wasActive = Boolean(existingLocal && existingLocal.trashed === 0);
-            const pathChanged = wasActive && existingLocal?.path !== resolved.path;
-
-            upsertVaultRecord({
-              meta: file,
-              parentDriveId: resolved.parentDriveId,
-              path: resolved.path,
-              contentMd: null,
-              syncedAt,
-            });
-            syncedCount += 1;
-
-            if (!wasActive) {
-              // Folder moved in or newly added: backfill all descendants recursively.
-              syncedCount += await crawlSubtree(file.id, resolved.path, syncedAt);
-            } else if (pathChanged) {
-              // Folder renamed or moved within root: recalculate all active descendant paths.
-              recalculateDescendantPaths(file.id, resolved.path, syncedAt);
-            }
-          } else {
-            const contentMd = fileKind === 'note' ? await drive.downloadFileText(file.id) : null;
-            upsertVaultRecord({
-              meta: file,
-              parentDriveId: resolved.parentDriveId,
-              path: resolved.path,
-              contentMd,
-              syncedAt,
-            });
-            syncedCount += 1;
-          }
-        }
-
-        if (page.newStartPageToken) {
-          newStartPageToken = page.newStartPageToken;
-        }
-        pageToken = page.nextPageToken;
-      }
-
-      db.transaction(() => {
-        setSyncState(SYNC_KEY_START_PAGE_TOKEN, newStartPageToken, syncedAt);
-        setSyncState(SYNC_KEY_LAST_SYNC_AT, syncedAt, syncedAt);
-        setSyncState(SYNC_KEY_LAST_SYNC_MODE, 'incremental', syncedAt);
       });
-
-      return {
-        mode: 'incremental',
-        syncedCount,
-        trashedCount,
-        startPageToken: newStartPageToken,
-        syncedAt,
-      };
     },
 
     getTree(): VaultTreeNode[] {
@@ -1226,9 +1244,18 @@ export function createVaultService(options: CreateVaultServiceOptions): VaultSer
         throw new AppError('NOT_FOUND', `Vault asset not found: ${fileId}`);
       }
 
+      if (row.mime_type.startsWith(DRIVE_GOOGLE_APPS_PREFIX)) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Google Workspace native files cannot be downloaded as binary assets',
+          { details: { driveFileId: row.drive_file_id, mimeType: row.mime_type } },
+        );
+      }
+
+      const cacheVersionKey = row.md5_checksum ?? row.head_revision_id ?? row.modified_time;
       const cached = await assetCache.getOrFetch({
         fileId: row.drive_file_id,
-        md5Checksum: row.md5_checksum,
+        md5Checksum: cacheVersionKey,
         fetcher: () => drive.downloadFileBytes(row.drive_file_id),
       });
 
@@ -1267,53 +1294,59 @@ export function createVaultService(options: CreateVaultServiceOptions): VaultSer
         });
       }
 
-      const existing = getActiveByPathNonFolderStmt.get(normalizedPath) as
-        | { drive_file_id: string }
-        | undefined;
-      if (existing) {
-        throw new AppError('CONFLICT', `An active file already exists at path: ${normalizedPath}`, {
-          details: { path: normalizedPath, existingDriveFileId: existing.drive_file_id },
-        });
-      }
+      return noteMutex.runExclusive(`create:${normalizedPath}`, async () => {
+        const existing = getActiveByPathNonFolderStmt.get(normalizedPath) as
+          | { drive_file_id: string }
+          | undefined;
+        if (existing) {
+          throw new AppError(
+            'CONFLICT',
+            `An active file already exists at path: ${normalizedPath}`,
+            {
+              details: { path: normalizedPath, existingDriveFileId: existing.drive_file_id },
+            },
+          );
+        }
 
-      const segments = normalizedPath.split('/');
-      const fileName = segments[segments.length - 1];
-      if (!fileName) {
-        throw new AppError('VALIDATION_ERROR', 'Invalid note file name');
-      }
-      const folderSegments = segments.slice(0, -1);
-      const syncedAt = new Date().toISOString();
+        const segments = normalizedPath.split('/');
+        const fileName = segments[segments.length - 1];
+        if (!fileName) {
+          throw new AppError('VALIDATION_ERROR', 'Invalid note file name');
+        }
+        const folderSegments = segments.slice(0, -1);
+        const syncedAt = new Date().toISOString();
 
-      const parentId = await ensureFolderChain(rootFolderId, folderSegments, syncedAt);
-      const createdMeta = await drive.createMarkdownFile({
-        name: fileName,
-        parentId,
-        contentMd: input.contentMd,
-      });
-
-      db.transaction(() => {
-        upsertVaultRecord({
-          meta: createdMeta,
-          parentDriveId: parentId,
-          path: normalizedPath,
+        const parentId = await ensureFolderChain(rootFolderId, folderSegments, syncedAt);
+        const createdMeta = await drive.createMarkdownFile({
+          name: fileName,
+          parentId,
           contentMd: input.contentMd,
-          syncedAt,
         });
-        db.appendActivityEvent({
-          entityType: 'vault_file',
-          entityId: createdMeta.id,
-          action: 'created',
-          actorId: input.actorId.trim(),
-          summary: `Created note ${normalizedPath}`,
-          createdAt: syncedAt,
-        });
-      });
 
-      const saved = getActiveNoteByIdStmt.get(createdMeta.id) as VaultFileRow | undefined;
-      if (!saved) {
-        throw new AppError('INTERNAL_ERROR', 'Failed to load created note');
-      }
-      return mapNoteDetail(saved);
+        db.transaction(() => {
+          upsertVaultRecord({
+            meta: createdMeta,
+            parentDriveId: parentId,
+            path: normalizedPath,
+            contentMd: input.contentMd,
+            syncedAt,
+          });
+          db.appendActivityEvent({
+            entityType: 'vault_file',
+            entityId: createdMeta.id,
+            action: 'created',
+            actorId: input.actorId.trim(),
+            summary: `Created note ${normalizedPath}`,
+            createdAt: syncedAt,
+          });
+        });
+
+        const saved = getActiveNoteByIdStmt.get(createdMeta.id) as VaultFileRow | undefined;
+        if (!saved) {
+          throw new AppError('INTERNAL_ERROR', 'Failed to load created note');
+        }
+        return mapNoteDetail(saved);
+      });
     },
 
     async updateNote(input: UpdateNoteInput): Promise<VaultNoteDetail> {
@@ -1350,6 +1383,20 @@ export function createVaultService(options: CreateVaultServiceOptions): VaultSer
             'VALIDATION_ERROR',
             'Google Workspace native files cannot be updated as markdown',
           );
+        }
+
+        const remoteFileKind = classifyFileKind(
+          remoteMeta.mimeType,
+          remoteMeta.name.normalize('NFC'),
+        );
+        if (remoteFileKind !== 'note') {
+          throw new AppError('VALIDATION_ERROR', 'Target file is no longer a markdown note', {
+            details: {
+              driveFileId: remoteMeta.id,
+              name: remoteMeta.name,
+              mimeType: remoteMeta.mimeType,
+            },
+          });
         }
 
         // Re-verify parent chain remotely (do not trust stale local cache).
