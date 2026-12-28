@@ -89,6 +89,7 @@ export class OAuthTokenStore {
   private readonly key: Buffer | null;
   private readonly now: () => number;
   private readonly refreshBufferMs: number;
+  private refreshInFlight: Promise<string> | null = null;
 
   private readonly selectRowStmt;
   private readonly selectStatusStmt;
@@ -309,6 +310,10 @@ export class OAuthTokenStore {
       return tokens.accessToken;
     }
 
+    if (this.refreshInFlight !== null) {
+      return this.refreshInFlight;
+    }
+
     if (!tokens.refreshToken) {
       throw new AppError(
         'UNAUTHORIZED',
@@ -316,36 +321,46 @@ export class OAuthTokenStore {
       );
     }
 
-    let refreshed: Awaited<ReturnType<GoogleOAuthClient['refreshAccessToken']>>;
-    try {
-      refreshed = await oauthClient.refreshAccessToken({
-        clientId: clientConfig.clientId,
-        clientSecret: clientConfig.clientSecret,
-        refreshToken: tokens.refreshToken,
-      });
-    } catch (err) {
-      if (err instanceof AppError && err.code === 'UNAUTHORIZED') {
-        throw err;
+    const refreshToken = tokens.refreshToken;
+    const refreshPromise = (async (): Promise<string> => {
+      let refreshed: Awaited<ReturnType<GoogleOAuthClient['refreshAccessToken']>>;
+      try {
+        refreshed = await oauthClient.refreshAccessToken({
+          clientId: clientConfig.clientId,
+          clientSecret: clientConfig.clientSecret,
+          refreshToken,
+        });
+      } catch (err) {
+        if (err instanceof AppError && err.code === 'UNAUTHORIZED') {
+          throw err;
+        }
+        throw new AppError('UNAUTHORIZED', 'Failed to refresh Google OAuth access token', {
+          cause: err,
+        });
       }
-      throw new AppError('UNAUTHORIZED', 'Failed to refresh Google OAuth access token', {
-        cause: err,
+
+      const nextExpiresAt =
+        refreshed.expiresAt ??
+        (refreshed.expiresInSec !== undefined
+          ? new Date(this.now() + refreshed.expiresInSec * 1000).toISOString()
+          : null);
+
+      this.saveTokens({
+        email: tokens.email,
+        accessToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken,
+        scope: refreshed.scope ?? tokens.scope,
+        expiresAt: nextExpiresAt,
       });
+
+      return refreshed.accessToken;
+    })();
+
+    this.refreshInFlight = refreshPromise;
+    try {
+      return await refreshPromise;
+    } finally {
+      this.refreshInFlight = null;
     }
-
-    const nextExpiresAt =
-      refreshed.expiresAt ??
-      (refreshed.expiresInSec !== undefined
-        ? new Date(this.now() + refreshed.expiresInSec * 1000).toISOString()
-        : null);
-
-    this.saveTokens({
-      email: tokens.email,
-      accessToken: refreshed.accessToken,
-      refreshToken: refreshed.refreshToken,
-      scope: refreshed.scope ?? tokens.scope,
-      expiresAt: nextExpiresAt,
-    });
-
-    return refreshed.accessToken;
   }
 }

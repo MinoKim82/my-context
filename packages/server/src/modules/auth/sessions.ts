@@ -56,9 +56,25 @@ export function isAllowedEmail(email: string, allowedEmails: readonly string[]):
   return false;
 }
 
+function hasInvalidCookieChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f || code === 0x3b) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildSessionCookieHeader(rawToken: string, options: SessionCookieOptions): string {
+  if (!rawToken || hasInvalidCookieChars(rawToken)) {
+    throw new AppError('VALIDATION_ERROR', 'Session cookie token contains invalid characters');
+  }
+  if (!Number.isFinite(options.maxAgeSec) || options.maxAgeSec < 0) {
+    throw new AppError('VALIDATION_ERROR', 'Cookie maxAgeSec must be a finite non-negative number');
+  }
   const name = options.cookieName ?? SESSION_COOKIE_NAME;
-  const maxAge = Math.max(0, Math.floor(options.maxAgeSec));
+  const maxAge = Math.floor(options.maxAgeSec);
   const parts = [`${name}=${rawToken}`, 'HttpOnly', 'SameSite=Lax', 'Path=/', `Max-Age=${maxAge}`];
   if (options.secure) {
     parts.push('Secure');
@@ -79,13 +95,17 @@ export function verifyOriginHeader(
   originHeader: string | undefined,
   publicBaseUrl: string,
 ): boolean {
-  if (!originHeader || originHeader.trim() === '') {
+  if (!originHeader) {
+    return false;
+  }
+  const trimmed = originHeader.trim();
+  if (trimmed === '') {
     return false;
   }
   let requestOrigin: URL;
   let expectedOrigin: URL;
   try {
-    requestOrigin = new URL(originHeader.trim());
+    requestOrigin = new URL(trimmed);
     expectedOrigin = new URL(publicBaseUrl.trim());
   } catch {
     return false;
@@ -95,6 +115,9 @@ export function verifyOriginHeader(
     return false;
   }
   if (requestOrigin.protocol !== 'http:' && requestOrigin.protocol !== 'https:') {
+    return false;
+  }
+  if (requestOrigin.origin !== trimmed) {
     return false;
   }
 
@@ -112,8 +135,11 @@ export class SessionService {
 
   constructor(db: DatabaseHandle, options: SessionServiceOptions = {}) {
     const defaultTtlMs = options.defaultTtlMs ?? DEFAULT_SESSION_TTL_MS;
-    if (defaultTtlMs <= 0) {
-      throw new AppError('VALIDATION_ERROR', 'Session default TTL must be positive');
+    if (!Number.isFinite(defaultTtlMs) || defaultTtlMs <= 0) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Session default TTL must be a positive finite number',
+      );
     }
     this.defaultTtlMs = defaultTtlMs;
     this.now = options.now ?? (() => Date.now());
@@ -146,8 +172,8 @@ export class SessionService {
       throw new AppError('VALIDATION_ERROR', 'Session email must not be empty');
     }
     const effectiveTtlMs = ttlMs ?? this.defaultTtlMs;
-    if (effectiveTtlMs <= 0) {
-      throw new AppError('VALIDATION_ERROR', 'Session TTL must be positive');
+    if (!Number.isFinite(effectiveTtlMs) || effectiveTtlMs <= 0) {
+      throw new AppError('VALIDATION_ERROR', 'Session TTL must be a positive finite number');
     }
 
     const rawToken = randomBytes(32).toString('base64url');

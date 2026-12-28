@@ -90,7 +90,7 @@ const googleTokenPayloadSchema = z.object({
 });
 
 const googleUserInfoPayloadSchema = z.object({
-  email: z.string().min(1),
+  email: z.string().trim().min(1),
   email_verified: z.boolean(),
   sub: z.string().min(1).optional(),
   name: z.string().optional(),
@@ -278,6 +278,21 @@ export class OAuthStateStore {
   }
 
   issue(options: { redirectTo?: string } = {}): OAuthStateEntry {
+    if (options.redirectTo !== undefined) {
+      const target = options.redirectTo;
+      if (
+        !target.startsWith('/') ||
+        target.startsWith('//') ||
+        target.startsWith('\\') ||
+        target.startsWith('/\\')
+      ) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'OAuth redirectTo must be a relative path starting with /',
+        );
+      }
+    }
+
     this.prune();
 
     while (this.entries.size >= this.maxEntries) {
