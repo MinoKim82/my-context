@@ -22,9 +22,9 @@
 ### M3. Google OAuth 및 Obsidian 노트 동기화 (초안)
 
 - [x] Google Drive OAuth 연동 및 인증 흐름 핵심 서비스 구현 (`auth` 모듈: OAuth/토큰/세션/에이전트 토큰)
-- [ ] Google Drive에 공유된 Obsidian 노트 전체 동기화 및 색인 구현
+- [x] Google Drive에 공유된 Obsidian 노트 전체 동기화 및 색인 구현 (`vault` 모듈: Drive REST v3 어댑터, Changes API 증분 동기화/폴더 트리 추적, Write-through 낙관적 잠금, 온디맨드 자산 디스크 캐시)
 - [x] 사용자 기본 프로필 및 핀 노트 관리 서비스 구현 (`profile` 모듈)
-- [ ] Obsidian 노트 검색 기능 구현
+- [x] Obsidian 노트 검색 기능 구현 (`vault` 모듈: FTS5 전문 검색, 위키링크 해석)
 
 ### M4. MCP 서버 및 다중 에이전트 협업 프로토콜 (초안)
 
@@ -40,10 +40,11 @@
 
 ## 현재 상태
 
-Wave 1 핵심 서비스 3개 모듈(`auth`, `profile`, `collab`)의 구현, 코드 리뷰 보완, 순차 rebase 및 통합 검증을 완료했다. `auth` 모듈은 Google OAuth/refresh 제어, 암호화 토큰 저장, 대시보드 세션과 에이전트 Bearer 토큰 관리를 제공하고, `profile` 모듈은 사용자 프로필 섹션과 핀 노트 관리 및 이벤트 기록을 제공하며, `collab` 모듈은 공유 task, progress 로그, 토론 스레드/댓글 및 커서 기반 변경 조회를 제공한다. 통합 검증(`pnpm lint`, `pnpm typecheck`, `pnpm test` 7개 파일 59개 통과, `pnpm build`)을 통과했으며, 다음으로 Google Drive 동기화/색인 모듈과 HTTP/MCP 라우트 연동을 진행할 예정이다.
+Wave 1 핵심 서비스(`auth`, `profile`, `collab`)에 이어 Wave 2 `vault` 모듈의 구현, 코드 리뷰 보완 및 통합 검증을 완료해 M3 핵심 서비스 구축을 마쳤다. `vault` 모듈은 Google Drive REST API v3 어댑터, Changes API 증분 동기화 및 폴더 트리 추적, FTS5 전문 검색, 위키링크 해석, Write-through 낙관적 잠금과 per-note/sync 직렬화, 온디맨드 자산 디스크 캐시 및 MIME/IDOR 보안 검증을 제공한다. 통합 검증(`pnpm lint`, `pnpm typecheck`, `pnpm test` 8개 파일 73개 통과, `pnpm build`)을 통과했으며, 다음으로 HTTP API 및 MCP 서버 도구 라우트 연동과 웹 대시보드 구현을 진행할 예정이다.
 
 ## 최근 변경
 
+- 2026-12-28 Wave 2 vault 모듈(Drive REST v3, Changes API 증분 동기화, FTS5 검색, 위키링크, Write-through 잠금, 자산 캐시) 구현, 리뷰 보완 및 통합 검증 완료 (테스트 8개 파일 73개 통과)
 - 2026-12-28 Wave 1 핵심 서비스 모듈(auth, profile, collab) 구현, 리뷰 보완 및 통합 검증 완료 (테스트 7개 파일 59개 통과)
 - 2026-12-28 Stateless MCP Streamable HTTP /mcp 라우트, DB Bearer 토큰 인증, whoami 스모크 도구 구현 및 통합 테스트 검증 완료 (전체 테스트 25개 통과)
 - 2026-12-28 pnpm workspace 모노레포 뼈대(@my-context/shared, server, web), SQLite 초기 저장소/암호화, Fastify /healthz, Dockerfile/CI 구성 및 테스트 17개 통과
