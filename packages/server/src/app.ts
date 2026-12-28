@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import fastifyStatic from '@fastify/static';
-import { AppError, type HealthResponse, serializeError } from '@my-context/shared';
+import { AppError, type ErrorCode, type HealthResponse, serializeError } from '@my-context/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { AppConfig } from './config.js';
 import { registerRestRoutes } from './http/index.js';
@@ -62,10 +62,28 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         ? (err as { statusCode: number }).statusCode
         : undefined;
     const errMessage = err instanceof Error && err.message ? err.message : 'Bad Request';
-    const normalizedError =
-      !(err instanceof AppError) && statusCode === 400
-        ? new AppError('VALIDATION_ERROR', errMessage)
-        : err;
+
+    let normalizedError: unknown = err;
+    if (
+      !(err instanceof AppError) &&
+      statusCode !== undefined &&
+      statusCode >= 400 &&
+      statusCode < 500
+    ) {
+      let code: ErrorCode = 'VALIDATION_ERROR';
+      if (statusCode === 401) {
+        code = 'UNAUTHORIZED';
+      } else if (statusCode === 403) {
+        code = 'FORBIDDEN';
+      } else if (statusCode === 404) {
+        code = 'NOT_FOUND';
+      } else if (statusCode === 405) {
+        code = 'METHOD_NOT_ALLOWED';
+      } else if (statusCode === 409) {
+        code = 'CONFLICT';
+      }
+      normalizedError = new AppError(code, errMessage, { statusCode });
+    }
 
     const serialized = serializeError(normalizedError);
     if (serialized.statusCode >= 500) {

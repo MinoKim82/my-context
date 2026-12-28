@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import { AppError } from '@my-context/shared';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { z } from 'zod';
-import type { VaultService } from '../modules/vault/index.js';
+import type { VaultAssetResult, VaultService } from '../modules/vault/index.js';
 import { parseWithSchema } from './auth-guard.js';
 
 export interface VaultRoutesDeps {
@@ -58,9 +58,16 @@ function sanitizeAsciiFilename(name: string): string {
   return cleaned.length > 0 ? cleaned : 'download';
 }
 
+function encodeRfc5987ValueChars(filename: string): string {
+  return encodeURIComponent(filename).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
 function buildContentDisposition(disposition: 'inline' | 'attachment', filename: string): string {
   const asciiFallback = sanitizeAsciiFilename(filename);
-  const utf8Encoded = encodeURIComponent(filename);
+  const utf8Encoded = encodeRfc5987ValueChars(filename);
   return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
 }
 
@@ -81,68 +88,91 @@ function matchesIfNoneMatch(headerValue: string | undefined, etag: string): bool
   return false;
 }
 
-interface ByteRange {
-  start: number;
-  end: number;
-}
+type ByteRangeParseResult =
+  | { kind: 'valid'; start: number; end: number }
+  | { kind: 'unsatisfiable' }
+  | { kind: 'ignore' };
 
-function parseSingleByteRange(rangeHeader: string, fileSize: number): ByteRange | null {
+function parseSingleByteRange(rangeHeader: string, fileSize: number): ByteRangeParseResult {
   const trimmed = rangeHeader.trim();
   if (!trimmed.startsWith('bytes=')) {
-    return null;
+    return { kind: 'ignore' };
   }
   const spec = trimmed.slice('bytes='.length).trim();
   if (spec === '' || spec.includes(',')) {
-    return null;
+    return { kind: 'ignore' };
   }
   const dashIndex = spec.indexOf('-');
   if (dashIndex === -1) {
-    return null;
-  }
-  if (fileSize <= 0) {
-    return null;
+    return { kind: 'ignore' };
   }
 
   const startPart = spec.slice(0, dashIndex).trim();
   const endPart = spec.slice(dashIndex + 1).trim();
 
   if (startPart === '' && endPart === '') {
-    return null;
+    return { kind: 'ignore' };
   }
 
   if (startPart === '') {
     if (!/^\d+$/.test(endPart)) {
-      return null;
+      return { kind: 'ignore' };
     }
     const suffixLength = Number.parseInt(endPart, 10);
-    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
-      return null;
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0 || fileSize <= 0) {
+      return { kind: 'unsatisfiable' };
     }
     const start = Math.max(0, fileSize - suffixLength);
-    return { start, end: fileSize - 1 };
+    return { kind: 'valid', start, end: fileSize - 1 };
   }
 
   if (!/^\d+$/.test(startPart)) {
-    return null;
+    return { kind: 'ignore' };
   }
   const start = Number.parseInt(startPart, 10);
-  if (!Number.isSafeInteger(start) || start < 0 || start >= fileSize) {
-    return null;
+  if (!Number.isSafeInteger(start) || start < 0) {
+    return { kind: 'ignore' };
+  }
+  if (fileSize <= 0 || start >= fileSize) {
+    return { kind: 'unsatisfiable' };
   }
 
   if (endPart === '') {
-    return { start, end: fileSize - 1 };
+    return { kind: 'valid', start, end: fileSize - 1 };
   }
 
   if (!/^\d+$/.test(endPart)) {
-    return null;
+    return { kind: 'ignore' };
   }
   const parsedEnd = Number.parseInt(endPart, 10);
   if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) {
-    return null;
+    return { kind: 'unsatisfiable' };
   }
   const end = Math.min(parsedEnd, fileSize - 1);
-  return { start, end };
+  return { kind: 'valid', start, end };
+}
+
+function isEnoentError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 'ENOENT';
+}
+
+async function resolveAssetWithStat(
+  vault: VaultService,
+  driveFileId: string,
+): Promise<{ asset: VaultAssetResult; fileSize: number }> {
+  const firstAsset = await vault.getAsset({ driveFileId });
+  try {
+    const firstStat = await stat(firstAsset.cachePath);
+    return { asset: firstAsset, fileSize: firstStat.size };
+  } catch (err) {
+    if (!isEnoentError(err)) {
+      throw err;
+    }
+  }
+
+  const retriedAsset = await vault.getAsset({ driveFileId });
+  const retriedStat = await stat(retriedAsset.cachePath);
+  return { asset: retriedAsset, fileSize: retriedStat.size };
 }
 
 export function registerVaultRoutes(app: FastifyInstance, deps: VaultRoutesDeps): void {
@@ -188,7 +218,7 @@ export function registerVaultRoutes(app: FastifyInstance, deps: VaultRoutesDeps)
 
   app.get('/api/vault/assets/:fileId', { preHandler: sessionGuard }, async (request, reply) => {
     const params = parseWithSchema(assetParamsSchema, request.params, 'params');
-    const asset = await vault.getAsset({ driveFileId: params.fileId });
+    const { asset, fileSize } = await resolveAssetWithStat(vault, params.fileId);
 
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('ETag', asset.etag);
@@ -218,30 +248,38 @@ export function registerVaultRoutes(app: FastifyInstance, deps: VaultRoutesDeps)
       return reply.status(304).send();
     }
 
-    const fileStat = await stat(asset.cachePath);
-    const fileSize = fileStat.size;
     const rangeHeader =
       typeof request.headers.range === 'string' ? request.headers.range : undefined;
 
     if (rangeHeader) {
-      const byteRange = parseSingleByteRange(rangeHeader, fileSize);
-      if (!byteRange) {
+      const parsedRange = parseSingleByteRange(rangeHeader, fileSize);
+      if (parsedRange.kind === 'unsatisfiable') {
         reply.header('Content-Range', `bytes */${fileSize}`);
         return reply.status(416).send();
       }
-
-      const chunkSize = byteRange.end - byteRange.start + 1;
-      reply.header('Content-Range', `bytes ${byteRange.start}-${byteRange.end}/${fileSize}`);
-      reply.header('Content-Length', String(chunkSize));
-      reply.type(asset.mimeType);
-      return reply
-        .status(206)
-        .send(createReadStream(asset.cachePath, { start: byteRange.start, end: byteRange.end }));
+      if (parsedRange.kind === 'valid') {
+        const chunkSize = parsedRange.end - parsedRange.start + 1;
+        reply.header('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${fileSize}`);
+        reply.header('Content-Length', String(chunkSize));
+        reply.type(asset.mimeType);
+        const stream = createReadStream(asset.cachePath, {
+          start: parsedRange.start,
+          end: parsedRange.end,
+        });
+        stream.on('error', (err) => {
+          request.log.error({ err, fileId: params.fileId }, 'Asset range stream read error');
+        });
+        return reply.status(206).send(stream);
+      }
     }
 
     reply.header('Content-Length', String(fileSize));
     reply.type(asset.mimeType);
-    return reply.status(200).send(createReadStream(asset.cachePath));
+    const stream = createReadStream(asset.cachePath);
+    stream.on('error', (err) => {
+      request.log.error({ err, fileId: params.fileId }, 'Asset stream read error');
+    });
+    return reply.status(200).send(stream);
   });
 
   app.get('/api/vault/sync/status', { preHandler: sessionGuard }, async (_request, reply) => {
